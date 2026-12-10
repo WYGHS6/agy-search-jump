@@ -262,6 +262,9 @@
     bar = document.createElement('div');
     bar.id = SEARCH_JUMP_BAR_ID;
     bar.setAttribute('data-find-ignore', '1');
+    bar.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
 
     const label = document.createElement('span');
     label.className = 'ag-sj-label';
@@ -566,6 +569,10 @@
     const n = sjMatches.length;
     sjActiveIdx = ((idx % n) + n) % n;
     const m = sjMatches[sjActiveIdx];
+    const pagCtx = sjFindPaginationContext(sjActiveConvId);
+    if (pagCtx && pagCtx.stopAutoScroll) {
+      try { pagCtx.stopAutoScroll(); } catch (e) {}
+    }
     sjApplyHighlights(sjActiveIdx);
     sjScrollToMatch(m, smooth);
     const stepPrefix = sjJumpedStep !== null ? ('#' + sjJumpedStep + ' · ') : '';
@@ -576,23 +583,31 @@
       const idxSnap = sjActiveIdx;
       const convSnap = sjActiveConvId;
       sjUserScrolled = false;
-      setTimeout(() => {
-        if (disposed || sjRunSeq !== seqSnap || sjActiveIdx !== idxSnap || sjUserScrolled) return;
-        if (convSnap && sjGetConvIdFromPath() !== convSnap) {
-          sjCloseBar(true);
-          return;
-        }
-        const curM = sjMatches[idxSnap];
-        if (!curM) return;
-        const scroller = sjGetConversationScroller();
-        if (!scroller) return;
-        let rect = null;
-        try { rect = curM.range ? curM.range.getBoundingClientRect() : curM.element.getBoundingClientRect(); } catch (e) {}
-        const sRect = scroller.getBoundingClientRect();
-        if (!rect || rect.bottom < sRect.top + 20 || rect.top > sRect.bottom - 20) {
-          sjScrollToMatch(curM, false);
-        }
-      }, 420);
+      const verifyAt = (delayMs) => {
+        setTimeout(() => {
+          if (disposed || sjRunSeq !== seqSnap || sjActiveIdx !== idxSnap || sjUserScrolled) return;
+          if (convSnap && sjGetConvIdFromPath() !== convSnap) {
+            sjCloseBar(true);
+            return;
+          }
+          const curM = sjMatches[idxSnap];
+          if (!curM) return;
+          const scroller = sjGetConversationScroller();
+          if (!scroller) return;
+          let rect = null;
+          try { rect = curM.range ? curM.range.getBoundingClientRect() : curM.element.getBoundingClientRect(); } catch (e) {}
+          const sRect = scroller.getBoundingClientRect();
+          if (!rect || rect.bottom < sRect.top + 20 || rect.top > sRect.bottom - 20) {
+            const pCtx = sjFindPaginationContext(convSnap);
+            if (pCtx && pCtx.stopAutoScroll) {
+              try { pCtx.stopAutoScroll(); } catch (e) {}
+            }
+            sjScrollToMatch(curM, false);
+          }
+        }, delayMs);
+      };
+      verifyAt(320);
+      verifyAt(850);
     }
   }
 
@@ -605,7 +620,8 @@
       if (refreshed.length) {
         sjMatches = refreshed;
       } else {
-        sjCloseBar(true);
+        const stepPrefix = sjJumpedStep !== null ? ('#' + sjJumpedStep + ' · ') : '';
+        sjUpdateBar(stepPrefix + '当前视口无更多命中', false);
         return;
       }
     }
@@ -715,6 +731,14 @@
     };
   }
 
+  function sjNormalizeStartIndex(startIndex, totalStepsLength) {
+    if (typeof startIndex !== 'number') return null;
+    if (startIndex < 0 && typeof totalStepsLength === 'number' && totalStepsLength > 0) {
+      return Math.max(0, totalStepsLength + startIndex);
+    }
+    return startIndex;
+  }
+
   async function sjTeleportToStep(stepIndex, seq, lockedConvId) {
     let ctxInfo = null;
     const waitPagStart = Date.now();
@@ -727,17 +751,18 @@
     if (!ctxInfo || !ctxInfo.pagination || typeof ctxInfo.pagination.navigateTo !== 'function') {
       return false;
     }
+    if (ctxInfo.stopAutoScroll) {
+      try { ctxInfo.stopAutoScroll(); } catch (e) {}
+    }
+    const effStart = sjNormalizeStartIndex(ctxInfo.startIndex, ctxInfo.totalStepsLength);
     const inCurrentSlice =
-      typeof ctxInfo.startIndex === 'number' &&
-      stepIndex >= ctxInfo.startIndex &&
+      typeof effStart === 'number' &&
+      stepIndex >= effStart &&
       (ctxInfo.endIndexExclusive === null || stepIndex < ctxInfo.endIndexExclusive);
     if (inCurrentSlice) {
       return true;
     }
 
-    if (ctxInfo.stopAutoScroll) {
-      try { ctxInfo.stopAutoScroll(); } catch (e) {}
-    }
     const targetStart = Math.max(0, stepIndex - 6);
     sjUpdateBar('跳转至 #' + stepIndex + '…', false);
     try {
@@ -750,12 +775,16 @@
     while (Date.now() - startTs < 5000) {
       if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) return false;
       const cur = sjFindPaginationContext(lockedConvId);
+      const curEffStart = cur ? sjNormalizeStartIndex(cur.startIndex, cur.totalStepsLength) : null;
       if (
         cur &&
-        typeof cur.startIndex === 'number' &&
-        stepIndex >= cur.startIndex &&
+        typeof curEffStart === 'number' &&
+        stepIndex >= curEffStart &&
         (cur.endIndexExclusive === null || stepIndex < cur.endIndexExclusive)
       ) {
+        if (cur.stopAutoScroll) {
+          try { cur.stopAutoScroll(); } catch (e) {}
+        }
         const conv = document.querySelector('[data-testid="conversation-view"]');
         const hasMsgs = conv && conv.querySelectorAll('[data-testid="user-message"], [data-testid="agent-response"]').length > 0;
         if (hasMsgs) {
