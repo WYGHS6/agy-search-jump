@@ -1,7 +1,7 @@
 {
   "name": "agy-search-jump",
   "displayName": "搜索定位 · Search Jump",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "独立的 Antigravity 搜索对话直达定位扩展——直取后端精确 matchedStepIndex 并驱动原生切片导航直达历史命中消息、居中双色高亮并支持上下条切换，零依赖 theme-patch。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

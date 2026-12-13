@@ -1,5 +1,5 @@
 /**
- * agy-search-jump — Antigravity 搜索对话直达定位扩展（独立版 v1.0.0）
+ * agy-search-jump — Antigravity 搜索对话直达定位扩展（独立版 v1.0.1）
  *
  * 原理：
  * 1. 监听 FastPick 搜索窗（[data-testid="fastpick-input"] + [data-item-id]）左键点击或回车选中的搜索项。
@@ -98,7 +98,7 @@
     let pagRef = null;
     let stopAutoScroll = null;
     let trajectorySlice = null;
-    for (let up = 0; f && up < 40; up++) {
+    for (let up = 0; f && up < 65; up++) {
       const p = f.memoizedProps;
       if (p && typeof p === 'object') {
         if (!pagRef && p.paginationRef && p.paginationRef.current && typeof p.paginationRef.current.navigateTo === 'function') {
@@ -124,23 +124,37 @@
     }
     const s = trajectorySlice && trajectorySlice.stepsSlice ? trajectorySlice.stepsSlice : null;
     const total = trajectorySlice && typeof trajectorySlice.totalStepsLength === 'number' ? trajectorySlice.totalStepsLength : null;
+    const startIndex = s && typeof s.startIndex === 'number' ? s.startIndex : null;
+    const sliceLen =
+      trajectorySlice && Array.isArray(trajectorySlice.stepsInSlice) && trajectorySlice.stepsInSlice.length > 0
+        ? trajectorySlice.stepsInSlice.length
+        : (s && Array.isArray(s.steps) && s.steps.length > 0 ? s.steps.length : null);
+    let endIndexExclusive = null;
+    if (s && typeof s.endIndexExclusive === 'number') {
+      endIndexExclusive = s.endIndexExclusive;
+    } else if (startIndex !== null && sliceLen !== null) {
+      endIndexExclusive = startIndex + sliceLen;
+    } else {
+      endIndexExclusive = total;
+    }
     return {
       conversationId: convId,
       pagination: pagRef.current,
       stopAutoScroll,
-      startIndex: s && typeof s.startIndex === 'number' ? s.startIndex : null,
-      endIndexExclusive: s && typeof s.endIndexExclusive === 'number' ? s.endIndexExclusive : total,
+      startIndex,
+      endIndexExclusive,
+      sliceLength: sliceLen,
       totalStepsLength: total
     };
   }
 
-  async function sjFetchMatchedStep(query, targetId) {
+  async function sjFetchMatchedStep(query, targetId, hintSnippet) {
     if (!query || !targetId) return null;
     const rpc = sjFindRpcClient();
     if (!rpc) return null;
     const tid = targetId.toLowerCase();
     const tries = [
-      { query, limit: 50 },
+      { query, limit: 120 },
       { query, limit: 200, filters: { archivedOnly: true } },
       { query, limit: 200, filters: { includeSideQuestions: true } }
     ];
@@ -148,17 +162,31 @@
       try {
         const res = await rpc.searchConversations(tries[i]);
         const list = (res && res.results) || [];
-        const hit = list.find((r) => {
+        const hits = list.filter((r) => {
           const cid = String((r && r.cascadeId) || '').toLowerCase();
           const sid = String((r && r.sideQuestionCascadeId) || '').toLowerCase();
           return cid === tid || sid === tid;
         });
-        if (hit) {
+        if (hits.length > 0) {
+          let hit = hits[0];
+          if (hits.length > 1 && hintSnippet) {
+            let bestSc = -1;
+            for (let k = 0; k < hits.length; k++) {
+              const sc = sjScoreWithSnippet(hits[k].snippet || '', hintSnippet);
+              if (sc > bestSc) {
+                bestSc = sc;
+                hit = hits[k];
+              }
+            }
+          }
           return {
             stepIndex: typeof hit.matchedStepIndex === 'number' && hit.matchedStepIndex >= 0 ? hit.matchedStepIndex : null,
             snippet: typeof hit.snippet === 'string' ? hit.snippet : '',
             matchSource: Number(hit.matchSource || 0)
           };
+        }
+        if (i === 0 && list.length < 120) {
+          continue;
         }
       } catch (e) {}
     }
@@ -214,6 +242,13 @@
   function sjGetConversationScroller() {
     const conv = document.querySelector('[data-testid="conversation-view"]');
     if (!conv) return null;
+    const directAuto = conv.querySelector('[data-testid="autoscroll-viewport"]');
+    if (directAuto && directAuto.isConnected) {
+      const acs = getComputedStyle(directAuto);
+      if ((acs.overflowY === 'auto' || acs.overflowY === 'scroll') && directAuto.scrollHeight > directAuto.clientHeight + 10) {
+        return directAuto;
+      }
+    }
     const nodes = [conv].concat(Array.from(conv.querySelectorAll('div')));
     let best = null;
     let bestScore = -1;
@@ -341,11 +376,20 @@
     return false;
   }
 
+  function sjStripMarkdown(str) {
+    return sjNormalizeText(
+      String(str || '')
+        .replace(/^\.{2,}|^…+|\.{2,}$|…+$/g, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[`*_~]/g, '')
+    );
+  }
+
   function sjScoreWithSnippet(contextText, snippet) {
     if (!snippet) return 0;
-    const cleanSnip = sjNormalizeText(snippet.replace(/^\.{2,}|^…+|\.{2,}$|…+$/g, '')).toLowerCase();
+    const cleanSnip = sjStripMarkdown(snippet).toLowerCase();
     if (cleanSnip.length < 3) return 0;
-    const ctxLow = sjNormalizeText(contextText).toLowerCase();
+    const ctxLow = sjStripMarkdown(contextText).toLowerCase();
     if (!ctxLow) return 0;
     if (ctxLow.includes(cleanSnip)) return 1000 + cleanSnip.length;
     const segs = cleanSnip.split(/[\s,，。！？!?；;：:、|/()（）[\]{}"'“”‘’]+/).filter((s) => s.length >= 2);
@@ -364,6 +408,48 @@
       }
     }
     return score;
+  }
+
+  function sjBuildCrossNodeRange(container, needleLow) {
+    try {
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      const segments = [];
+      let combined = '';
+      let tn;
+      while ((tn = walker.nextNode())) {
+        const val = tn.nodeValue || '';
+        if (!val || sjIsHiddenNode(tn, container)) continue;
+        const start = combined.length;
+        combined += val;
+        segments.push({ node: tn, start, end: combined.length });
+      }
+      const idx = combined.toLowerCase().indexOf(needleLow);
+      if (idx === -1) return null;
+      const endIdx = idx + needleLow.length;
+      let startNode = null;
+      let startOff = 0;
+      let endNode = null;
+      let endOff = 0;
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!startNode && idx >= seg.start && idx < seg.end) {
+          startNode = seg.node;
+          startOff = idx - seg.start;
+        }
+        if (endIdx > seg.start && endIdx <= seg.end) {
+          endNode = seg.node;
+          endOff = endIdx - seg.start;
+          break;
+        }
+      }
+      if (!startNode || !endNode) return null;
+      const range = document.createRange();
+      range.setStart(startNode, startOff);
+      range.setEnd(endNode, endOff);
+      const rect = range.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) return range;
+    } catch (e) {}
+    return null;
   }
 
   function sjCollectMatches(query, snippet, allowMultiTokenFallback) {
@@ -421,12 +507,13 @@
     let results = scanRootsForNeedle(exactNeedle, null);
 
     if (results.length === 0) {
+      const blkSel = '[data-testid="planner-response-text"], [data-testid="user-message-content"], [data-testid="step-plan-chip"], p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, td, th, .ag-sent-paste-card';
       for (let rIdx = 0; rIdx < roots.length; rIdx++) {
         const root = roots[rIdx];
         if (!root || !root.isConnected || sjIsHiddenNode(root, conv)) continue;
         const normRoot = sjNormalizeText(root.textContent || '').toLowerCase();
         if (!normRoot.includes(exactNeedle)) continue;
-        const blocks = Array.from(root.querySelectorAll('p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, .ag-sent-paste-card'));
+        const blocks = Array.from(root.querySelectorAll(blkSel));
         let hitBlock = null;
         for (let b = 0; b < blocks.length; b++) {
           const blk = blocks[b];
@@ -437,9 +524,10 @@
           }
         }
         const targetEl = hitBlock || root;
+        const crossRange = sjBuildCrossNodeRange(targetEl, exactNeedle);
         results.push({
-          type: 'element',
-          range: null,
+          type: crossRange ? 'range' : 'element',
+          range: crossRange,
           element: targetEl,
           msgRoot: root,
           score: sjScoreWithSnippet(targetEl.textContent || '', snippet) + Math.round(sjScoreWithSnippet(normRoot, snippet) * 0.35)
@@ -566,6 +654,10 @@
     const n = sjMatches.length;
     sjActiveIdx = ((idx % n) + n) % n;
     const m = sjMatches[sjActiveIdx];
+    const ctxPre = sjFindPaginationContext(sjActiveConvId);
+    if (ctxPre && ctxPre.stopAutoScroll) {
+      try { ctxPre.stopAutoScroll(); } catch (e) {}
+    }
     sjApplyHighlights(sjActiveIdx);
     sjScrollToMatch(m, smooth);
     const stepPrefix = sjJumpedStep !== null ? ('#' + sjJumpedStep + ' · ') : '';
@@ -576,23 +668,29 @@
       const idxSnap = sjActiveIdx;
       const convSnap = sjActiveConvId;
       sjUserScrolled = false;
-      setTimeout(() => {
-        if (disposed || sjRunSeq !== seqSnap || sjActiveIdx !== idxSnap || sjUserScrolled) return;
-        if (convSnap && sjGetConvIdFromPath() !== convSnap) {
-          sjCloseBar(true);
-          return;
-        }
-        const curM = sjMatches[idxSnap];
-        if (!curM) return;
-        const scroller = sjGetConversationScroller();
-        if (!scroller) return;
-        let rect = null;
-        try { rect = curM.range ? curM.range.getBoundingClientRect() : curM.element.getBoundingClientRect(); } catch (e) {}
-        const sRect = scroller.getBoundingClientRect();
-        if (!rect || rect.bottom < sRect.top + 20 || rect.top > sRect.bottom - 20) {
-          sjScrollToMatch(curM, false);
-        }
-      }, 420);
+      [260, 680, 1350].forEach((delay) => {
+        setTimeout(() => {
+          if (disposed || sjRunSeq !== seqSnap || sjActiveIdx !== idxSnap || sjUserScrolled) return;
+          if (convSnap && sjGetConvIdFromPath() !== convSnap) {
+            sjCloseBar(true);
+            return;
+          }
+          const curM = sjMatches[idxSnap];
+          if (!curM) return;
+          const scroller = sjGetConversationScroller();
+          if (!scroller) return;
+          let rect = null;
+          try { rect = curM.range ? curM.range.getBoundingClientRect() : curM.element.getBoundingClientRect(); } catch (e) {}
+          const sRect = scroller.getBoundingClientRect();
+          if (!rect || rect.bottom < sRect.top + 20 || rect.top > sRect.bottom - 20) {
+            const cNow = sjFindPaginationContext(convSnap);
+            if (cNow && cNow.stopAutoScroll) {
+              try { cNow.stopAutoScroll(); } catch (e) {}
+            }
+            sjScrollToMatch(curM, false);
+          }
+        }, delay);
+      });
     }
   }
 
@@ -629,6 +727,11 @@
   function sjFindLoadOlderBtn() {
     const conv = document.querySelector('[data-testid="conversation-view"]');
     if (!conv) return null;
+    const directOlder = conv.querySelector('[data-testid="load-older-messages-button"]');
+    if (directOlder && !directOlder.disabled) {
+      const dTxt = sjNormalizeText(directOlder.textContent || '');
+      if (!/no more older|没有更多/i.test(dTxt)) return directOlder;
+    }
     const pillBtn = conv.querySelector('[data-testid="load-more-status-pill"] button');
     if (pillBtn && !pillBtn.disabled) {
       const pTxt = sjNormalizeText(pillBtn.textContent || '');
@@ -715,7 +818,7 @@
     };
   }
 
-  async function sjTeleportToStep(stepIndex, seq, lockedConvId) {
+  async function sjTeleportToStep(stepIndex, seq, lockedConvId, forceOffset) {
     let ctxInfo = null;
     const waitPagStart = Date.now();
     while (Date.now() - waitPagStart < 3000) {
@@ -727,7 +830,13 @@
     if (!ctxInfo || !ctxInfo.pagination || typeof ctxInfo.pagination.navigateTo !== 'function') {
       return false;
     }
+    if (ctxInfo.stopAutoScroll) {
+      try { ctxInfo.stopAutoScroll(); } catch (e) {}
+    }
+    const offset = typeof forceOffset === 'number' ? forceOffset : 6;
+    const prevStart = ctxInfo.startIndex;
     const inCurrentSlice =
+      typeof forceOffset !== 'number' &&
       typeof ctxInfo.startIndex === 'number' &&
       stepIndex >= ctxInfo.startIndex &&
       (ctxInfo.endIndexExclusive === null || stepIndex < ctxInfo.endIndexExclusive);
@@ -735,13 +844,10 @@
       return true;
     }
 
-    if (ctxInfo.stopAutoScroll) {
-      try { ctxInfo.stopAutoScroll(); } catch (e) {}
-    }
-    const targetStart = Math.max(0, stepIndex - 6);
+    const targetStart = Math.max(0, stepIndex - offset);
     sjUpdateBar('跳转至 #' + stepIndex + '…', false);
     try {
-      ctxInfo.pagination.navigateTo(targetStart);
+      await ctxInfo.pagination.navigateTo(targetStart);
     } catch (e) {
       return false;
     }
@@ -756,10 +862,15 @@
         stepIndex >= cur.startIndex &&
         (cur.endIndexExclusive === null || stepIndex < cur.endIndexExclusive)
       ) {
+        if (cur.stopAutoScroll) {
+          try { cur.stopAutoScroll(); } catch (e) {}
+        }
         const conv = document.querySelector('[data-testid="conversation-view"]');
         const hasMsgs = conv && conv.querySelectorAll('[data-testid="user-message"], [data-testid="agent-response"]').length > 0;
         if (hasMsgs) {
-          await sjSleep(220);
+          if (cur.startIndex !== prevStart) {
+            await sjSleep(220);
+          }
           return true;
         }
       }
@@ -787,7 +898,7 @@
     sjClearHighlights();
     sjUpdateBar('定位中…', false);
 
-    const stepPromise = pending.stepPromise || sjFetchMatchedStep(pending.query, pending.targetId);
+    const stepPromise = pending.stepPromise || sjFetchMatchedStep(pending.query, pending.targetId, pending.snippet);
 
     const waitStart = Date.now();
     while (Date.now() - waitStart < 5000) {
@@ -810,7 +921,7 @@
     sjLastConvId = lockedConvId;
     sjLastHref = location.href;
 
-    const rpcHit = await Promise.race([stepPromise, sjSleep(2200).then(() => null)]);
+    const rpcHit = await Promise.race([stepPromise, sjSleep(3800).then(() => null)]);
     if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) {
       if (sjRunSeq === seq) sjCloseBar(false);
       return;
@@ -852,9 +963,29 @@
 
     if (matches.length === 0 && matchedStep !== null && !teleported) {
       await sjSleep(250);
-      teleported = await sjTeleportToStep(matchedStep, seq, lockedConvId);
+      teleported = await sjTeleportToStep(matchedStep, seq, lockedConvId, 6);
       if (teleported) {
-        matches = sjCollectMatches(pending.query, bestSnippet, false);
+        matches = sjCollectMatches(pending.query, bestSnippet, true);
+      }
+    }
+
+    if (matches.length === 0 && matchedStep !== null && teleported) {
+      matches = sjCollectMatches(pending.query, bestSnippet, true);
+      if (matches.length === 0) {
+        const widened = await sjTeleportToStep(matchedStep, seq, lockedConvId, 28);
+        if (widened) {
+          matches = sjCollectMatches(pending.query, bestSnippet, true);
+        }
+      }
+      if (matches.length === 0 && bestSnippet) {
+        const cleanSnip = sjStripMarkdown(bestSnippet);
+        const segs = cleanSnip
+          .split(/[\s,，。！？!?；;：:、|/()（）[\]{}"'“”‘’]+/)
+          .filter((s) => s.length >= 6 && s.length <= 24)
+          .sort((a, b) => b.length - a.length);
+        if (segs.length > 0) {
+          matches = sjCollectMatches(segs[0], bestSnippet, false);
+        }
       }
     }
 
@@ -900,6 +1031,11 @@
       const bestIdx = sjPickBestIndex(matches);
       sjFocusMatch(bestIdx, true, true);
     } else if (teleported && matchedStep !== null) {
+      const convNow = document.querySelector('[data-testid="conversation-view"]');
+      const foldAnchor = convNow && convNow.querySelector('[data-testid="thinking-collapsible-trigger"], [data-testid="worked-for-collapsible"], [data-testid="agent-response"], [data-testid="user-message"]');
+      if (foldAnchor) {
+        sjScrollToMatch({ type: 'element', range: null, element: foldAnchor }, true);
+      }
       sjUpdateBar('已定位至 #' + matchedStep + '（可能在折叠工具/思考块内）', false);
     } else {
       sjUpdateBar('未在正文消息中找到该词', false);
@@ -948,7 +1084,7 @@
   function sjSchedulePending(payload) {
     if (!payload || !payload.query || !payload.targetId) return;
     sjRunSeq += 1;
-    payload.stepPromise = sjFetchMatchedStep(payload.query, payload.targetId);
+    payload.stepPromise = sjFetchMatchedStep(payload.query, payload.targetId, payload.snippet);
     sjPending = payload;
     const prevHref = location.href;
     const prevConvId = sjGetConvIdFromPath();
@@ -1008,7 +1144,7 @@
     const row = t.closest('[data-testid="conversation-row-sidebar"], a[href*="/c/"]');
     if (row) {
       const sbContainer = row.closest('[data-testid="sidebar-split"] > div:first-child') || row.parentElement?.parentElement;
-      const liveSbInput = sbContainer && sbContainer.querySelector('input[type="text"], input[type="search"]');
+      const liveSbInput = sbContainer && sbContainer.querySelector('input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"])');
       const liveQ = liveSbInput && liveSbInput.offsetParent !== null ? sjNormalizeText(liveSbInput.value) : '';
       if (liveQ) {
         const href = row.getAttribute('href') || '';
