@@ -1,0 +1,44 @@
+{
+  "files": [
+    {
+      "path": "assets/logo.svg",
+      "bytes": 1015,
+      "sha256": "cbb664ef71abb22f935a5d17688d77c4cb1f57abf797480debebe294ceeebd1f"
+    },
+    {
+      "path": "custom.css",
+      "bytes": 12162,
+      "sha256": "7e1ac47700c9e152cc1ed65685d6028291ef766e93ae5b662566b6f29f2aefc7"
+    },
+    {
+      "path": "custom.js",
+      "bytes": 85590,
+      "sha256": "067541ee59db8c69fff54b0e10c069cdb0a7fa812bb4d61d75ade80b1ddb7654"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1063,
+      "sha256": "70224907278534d3ed6c45d9c75564b22e0e18a5233b13d7958b5b13bc624f46"
+    },
+    {
+      "path": "mcp_config.json",
+      "bytes": 143,
+      "sha256": "ab8522a90b1086a278de20b7cc51cba60f898d4316a9ff5886fba9502861fb4f"
+    },
+    {
+      "path": "plugin.json",
+      "bytes": 441,
+      "sha256": "a2fba8174fe2e6e9286a8f150b28a444b2c8ad3bc3d138d46785dec29e682f51"
+    },
+    {
+      "path": "README.md",
+      "bytes": 4592,
+      "sha256": "b5d39a1c48914c13aa1998a013547635673e41c0179962a3e34baa45c48a9cf9"
+    },
+    {
+      "path": "server/search_jump_mcp.mjs",
+      "bytes": 8616,
+      "sha256": "b458a186c0a191530d81ab51391c8236abf44ba2c05f0726f8c24b2ac2b1e12e"
+    }
+  ]
+}

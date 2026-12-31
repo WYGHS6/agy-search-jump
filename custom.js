@@ -1,18 +1,113 @@
-/**
- * agy-search-jump — Antigravity 搜索对话直达定位扩展（独立版 v1.0.1）
- *
- * 原理：
- * 1. 监听 FastPick 搜索窗（[data-testid="fastpick-input"] + [data-item-id]）左键点击或回车选中的搜索项。
- * 2. 通过页面 React Fiber 读取内置 RPC 客户端并查询精确 matchedStepIndex 与命中摘要 snippet。
- * 3. 进入目标会话后直接驱动会话组件内置的 paginationRef.current.navigateTo(matchedStepIndex - 6)
- *    直达对应历史切片（千轮以上长对话零翻页、无上限），再居中滚动并用 CSS.highlights 双色高亮。
- * 4. 零第三方依赖，不依赖 theme-patch，亦兼容放入 theme-patch/user/ 挂载。
- */
+;((host)=>{
+  'use strict';
+  const {id,version,cleanup,style}={
+  "id": "agy-search-jump",
+  "version": "2.1.0",
+  "cleanup": "__ag_search_jump_cleanup",
+  "style": "ag-search-jump-style"
+};
+  const registry=window.__agyPublicPluginsV1 ||= Object.create(null);
+  const owner=host && typeof host.onCleanup==='function'?'theme':'native';
+  const prev=registry[id];
+  if(owner==='native'&&prev?.alive?.()&&prev.owner==='theme')return;
+  if (prev?.dispose) prev.dispose();
+  if(id==='agy-selection-translate'&&typeof window.__ag_translate_cleanup==='function'){
+    window.__ag_translate_cleanup();
+    delete window.__ag_translate_cleanup;
+  }
+  const subscriptions=new Set();
+  const scoped=Object.create(host||null);
+  Object.defineProperty(scoped,'onCleanup',{value:fn=>{if(typeof fn==='function')subscriptions.add(fn)}});
+  let fn,dead=false;
+  const entry={owner,version,alive:()=>!dead&&registry[id]===entry&&window[cleanup]===dispose,dispose};
+  function dispose(){
+    if(dead)return;
+    dead=true;
+    if(registry[id]!==entry)return;
+    try{
+      for(const cb of subscriptions)try{cb()}catch{}
+      if(fn&&!subscriptions.has(fn))fn();
+    }finally{
+      subscriptions.clear();
+      if(window[cleanup]===dispose)delete window[cleanup];
+      if(owner==='native')document.getElementById(style)?.remove();
+      if(registry[id]===entry)delete registry[id];
+    }
+  }
+  registry[id]=entry;
+  try{
+    ((ctx)=>{
+/** agy-search-jump 2.1.0 · 会话正文定位与跨会话检索 */
 (function () {
-  if (typeof window.__ag_search_jump_cleanup === 'function') {
-    try {
-      window.__ag_search_jump_cleanup();
-    } catch (e) {}
+  'use strict';
+  if (typeof window.__ag_search_jump_cleanup === 'function') window.__ag_search_jump_cleanup();
+  let disposed = false;
+  const timeouts = new Set();
+  const frames = new Set();
+  const requests = new Set();
+
+  function defer(fn, delay) {
+    const token = setTimeout(() => {
+      timeouts.delete(token);
+      if (!disposed) fn();
+    }, delay);
+    timeouts.add(token);
+    return token;
+  }
+
+  function cancel(token) {
+    if (timeouts.delete(token)) clearTimeout(token);
+  }
+
+  function frame(fn) {
+    const id = requestAnimationFrame(() => {
+      frames.delete(id);
+      if (!disposed) fn();
+    });
+    frames.add(id);
+  }
+
+  // RPC 客户端不一定接受 AbortSignal。用截止时间和代次阻止过时结果写回。
+  function bounded(operation, ms, owner) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const request = { owner, abort: () => finish(reject, new Error('cancelled')) };
+      requests.add(request);
+      const token = defer(() => finish(reject, new Error('timeout')), ms);
+      function finish(done, value) {
+        if (settled) return;
+        settled = true;
+        cancel(token);
+        requests.delete(request);
+        done(value);
+      }
+      try {
+        Promise.resolve(operation()).then(value => finish(resolve, value), error => finish(reject, error));
+      } catch (error) { finish(reject, error); }
+    });
+  }
+
+  function stopRequests(owner) {
+    for (const item of requests) if (item.owner === owner) item.abort();
+  }
+
+  function invalidateJump() {
+    sjRunSeq++;
+    sjPending = null;
+    clearInterval(sjRouteTimer);
+    sjRouteTimer = 0;
+    cancel(sjLocalInputDebounce);
+    sjLocalInputDebounce = 0;
+    stopRequests('jump');
+  }
+
+  let noticeTimer = 0;
+  function showToast(state, message, durationMs) {
+    const el = document.querySelector('#ag-search-jump-bar .ag-sj-status');
+    if (disposed || !el) return;
+    cancel(noticeTimer);
+    el.textContent = message;
+    noticeTimer = defer(() => { el.textContent = ''; }, durationMs);
   }
 
   const SEARCH_JUMP_BAR_ID = 'ag-search-jump-bar';
@@ -21,7 +116,6 @@
   const SEARCH_JUMP_PULSE_CLS = 'ag-search-jump-pulse';
   const SEARCH_JUMP_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-  let disposed = false;
   let sjPending = null;
   let sjRunSeq = 0;
   let sjMatches = [];
@@ -32,7 +126,7 @@
   let sjRouteTimer = 0;
   let sjUserScrolled = false;
   let sjLastHref = location.href;
-  let sjLastConvId = (location.pathname.match(SEARCH_JUMP_UUID_RE) || [])[0] || '';
+  let sjLastConvId = sjGetConvIdFromPath();
   let sjPulseEl = null;
   let sjPulseTimer = 0;
   let sjCachedRpc = null;
@@ -119,7 +213,7 @@
     }
     if (!pagRef) return null;
     const convId = trajectorySlice && trajectorySlice.conversationId ? String(trajectorySlice.conversationId).toLowerCase() : '';
-    if (expectedConvId && convId && convId !== expectedConvId.toLowerCase()) {
+    if (expectedConvId && (!convId || convId !== expectedConvId.toLowerCase())) {
       return null;
     }
     const s = trajectorySlice && trajectorySlice.stepsSlice ? trajectorySlice.stepsSlice : null;
@@ -134,8 +228,6 @@
       endIndexExclusive = s.endIndexExclusive;
     } else if (startIndex !== null && sliceLen !== null) {
       endIndexExclusive = startIndex + sliceLen;
-    } else {
-      endIndexExclusive = total;
     }
     return {
       conversationId: convId,
@@ -158,15 +250,22 @@
       { query, limit: 200, filters: { archivedOnly: true } },
       { query, limit: 200, filters: { includeSideQuestions: true } }
     ];
-    for (let i = 0; i < tries.length; i++) {
+    for (const params of tries) {
+      if (disposed) return null;
       try {
-        const res = await rpc.searchConversations(tries[i]);
+        const res = await bounded(() => rpc.searchConversations(params), 1200, 'jump');
         const list = (res && res.results) || [];
-        const hits = list.filter((r) => {
+        // 优先严格匹配主会话分支（非侧问），避免同一父会话下的侧问顶掉主会话步号
+        const primaryHits = list.filter((r) => {
           const cid = String((r && r.cascadeId) || '').toLowerCase();
           const sid = String((r && r.sideQuestionCascadeId) || '').toLowerCase();
-          return cid === tid || sid === tid;
+          return cid === tid && !sid;
         });
+        const sideHits = list.filter((r) => {
+          const sid = String((r && r.sideQuestionCascadeId) || '').toLowerCase();
+          return sid === tid;
+        });
+        const hits = primaryHits.length > 0 ? primaryHits : sideHits;
         if (hits.length > 0) {
           let hit = hits[0];
           if (hits.length > 1 && hintSnippet) {
@@ -180,15 +279,14 @@
             }
           }
           return {
-            stepIndex: typeof hit.matchedStepIndex === 'number' && hit.matchedStepIndex >= 0 ? hit.matchedStepIndex : null,
+            stepIndex: Number.isInteger(hit.matchedStepIndex) && hit.matchedStepIndex >= 0 ? hit.matchedStepIndex : null,
             snippet: typeof hit.snippet === 'string' ? hit.snippet : '',
             matchSource: Number(hit.matchSource || 0)
           };
         }
-        if (i === 0 && list.length < 120) {
-          continue;
-        }
-      } catch (e) {}
+      } catch (e) {
+        if (disposed || e?.message === 'cancelled') return null;
+      }
     }
     return null;
   }
@@ -208,7 +306,7 @@
       }
     } catch (e) {}
     if (sjPulseTimer) {
-      clearTimeout(sjPulseTimer);
+      cancel(sjPulseTimer);
       sjPulseTimer = 0;
     }
     if (sjPulseEl) {
@@ -220,23 +318,117 @@
     });
   }
 
-  function sjCloseBar(cancelPending) {
-    if (cancelPending) {
-      sjRunSeq += 1;
-      sjPending = null;
-      if (sjRouteTimer) {
-        clearInterval(sjRouteTimer);
-        sjRouteTimer = 0;
+  let sjConvResizeObs = null;
+  let sjConvResizeTarget = null;
+  let sjPosSyncTimer = 0;
+  let sjLastConvRectSig = '';
+
+  let queuedLayout = false;
+  function queueLayout() {
+    if (queuedLayout || disposed) return;
+    queuedLayout = true;
+    frame(() => {
+      queuedLayout = false;
+      sjSyncBarPositionIfChanged();
+    });
+  }
+
+  function sjStopLayoutWatch() {
+    if (sjConvResizeObs) {
+      try { sjConvResizeObs.disconnect(); } catch (e) {}
+      sjConvResizeObs = null;
+      sjConvResizeTarget = null;
+    }
+    if (sjPosSyncTimer) {
+      clearInterval(sjPosSyncTimer);
+      sjPosSyncTimer = 0;
+    }
+    sjLastConvRectSig = '';
+  }
+
+  function sjGetOverviewBottom() {
+    const ov = document.querySelector('[data-testid="overview-panel-host-sibling"]');
+    if (!ov || !ov.isConnected) return 0;
+    const cs = getComputedStyle(ov);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return 0;
+    const r = ov.getBoundingClientRect();
+    if (r.width < 40 || r.height < 20) return 0;
+    return Math.round(r.bottom);
+  }
+
+  function sjSyncBarPositionIfChanged() {
+    const bar = document.getElementById(SEARCH_JUMP_BAR_ID);
+    if (!bar || !bar.isConnected) {
+      sjStopLayoutWatch();
+      return;
+    }
+    const conv = document.querySelector('[data-testid="conversation-view"]');
+    if (!conv) return;
+    if (sjConvResizeObs && sjConvResizeTarget !== conv) {
+      try { sjConvResizeObs.disconnect(); } catch (e) {}
+      try { sjConvResizeObs.observe(conv); sjConvResizeTarget = conv; } catch (e) {}
+    }
+    const r = conv.getBoundingClientRect();
+    const ovBottom = sjGetOverviewBottom();
+    const sig = Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.right) + ',' + Math.round(r.width) + ',' + window.innerWidth + ',' + ovBottom;
+    if (sig !== sjLastConvRectSig || (shifted && shifted.conv !== conv)) {
+      sjLastConvRectSig = sig;
+      sjPositionBar(bar);
+    }
+  }
+
+  function sjStartLayoutWatch() {
+    const conv = document.querySelector('[data-testid="conversation-view"]');
+    if (typeof ResizeObserver === 'function' && conv) {
+      if (!sjConvResizeObs) {
+        sjConvResizeObs = new ResizeObserver(() => {
+          queueLayout();
+        });
+      }
+      if (sjConvResizeTarget !== conv) {
+        try { sjConvResizeObs.disconnect(); } catch (e) {}
+        try { sjConvResizeObs.observe(conv); sjConvResizeTarget = conv; } catch (e) {}
       }
     }
+    if (!sjPosSyncTimer) {
+      sjPosSyncTimer = setInterval(sjSyncBarPositionIfChanged, 180);
+    }
+  }
+
+  function sjCloseBar(cancelPending) {
+    sjStopLayoutWatch();
+    cancel(sjLocalInputDebounce);
+    sjLocalInputDebounce = 0;
+    cancel(noticeTimer);
+    if (cancelPending) invalidateJump();
     sjMatches = [];
     sjActiveIdx = -1;
     sjQuery = '';
     sjActiveConvId = '';
     sjJumpedStep = null;
     sjClearHighlights();
+    sjClearConvSideShift();
     const bar = document.getElementById(SEARCH_JUMP_BAR_ID);
     if (bar) bar.remove();
+  }
+
+  let shifted = null;
+  function sjClearConvSideShift() {
+    if (!shifted) return;
+    const { conv, previous, applied } = shifted;
+    if (conv.style.paddingRight === applied) conv.style.paddingRight = previous;
+    conv.removeAttribute('data-ag-sj-shifted');
+    shifted = null;
+  }
+
+  function sjSetConvSideShift(conv, sideW) {
+    if (!shifted || shifted.conv !== conv) {
+      sjClearConvSideShift();
+      shifted = { conv, previous: conv.style.paddingRight, applied: '' };
+    }
+    shifted.applied = (sideW + 22) + 'px';
+    conv.setAttribute('data-ag-sj-shifted', '1');
+    conv.style.paddingRight = shifted.applied;
   }
 
   function sjGetConversationScroller() {
@@ -277,15 +469,39 @@
     if (conv) {
       const r = conv.getBoundingClientRect();
       if (r.width > 200) {
-        const rightPx = Math.max(18, Math.round(window.innerWidth - r.right + 18));
-        const topPx = Math.max(50, Math.round(r.top + 12));
-        bar.style.right = rightPx + 'px';
+        const rightPx = Math.max(12, Math.round(window.innerWidth - r.right + 12));
+        const ovBottom = sjGetOverviewBottom();
+        const baseTop = Math.max(50, Math.round(r.top + 12));
+        const topPx = ovBottom > 0 ? Math.max(baseTop, Math.min(window.innerHeight - 180, ovBottom + 10)) : baseTop;
+
+        // 只要会话区总宽足够 (>= 820px)，直接像官方侧栏一样把消息往左挤、吃满左侧空白，右侧腾出宽敞侧边搜索栏
+        if (r.width >= 820) {
+          const sideW = Math.max(310, Math.min(410, Math.round(r.width * 0.31)));
+          bar.dataset.dock = 'side';
+          bar.style.right = rightPx + 'px';
+          bar.style.top = topPx + 'px';
+          bar.style.bottom = '18px';
+          bar.style.width = sideW + 'px';
+          sjSetConvSideShift(conv, sideW);
+          return;
+        }
+
+        sjClearConvSideShift();
+        bar.dataset.dock = 'top';
+        const topW = Math.max(320, Math.min(600, Math.round(r.width - 24)));
+        bar.style.right = Math.max(12, Math.round(window.innerWidth - r.right + 12)) + 'px';
         bar.style.top = topPx + 'px';
+        bar.style.bottom = 'auto';
+        bar.style.width = topW + 'px';
         return;
       }
     }
-    bar.style.right = '22px';
+    sjClearConvSideShift();
+    bar.dataset.dock = 'top';
+    bar.style.right = '18px';
     bar.style.top = '52px';
+    bar.style.bottom = 'auto';
+    bar.style.width = Math.min(580, Math.max(340, window.innerWidth - 36)) + 'px';
   }
 
   function sjEnsureBar() {
@@ -337,28 +553,299 @@
       sjCloseBar(true);
     });
 
-    bar.appendChild(label);
-    bar.appendChild(count);
-    bar.appendChild(prevBtn);
-    bar.appendChild(nextBtn);
-    bar.appendChild(closeBtn);
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ag-sj-input';
+    input.placeholder = '搜本窗正文 (Ctrl+Shift+F)';
+    function scheduleLocalSearch(val, immediate) {
+      invalidateJump();
+      const origin = sjGetConvIdFromPath();
+      const seq = sjRunSeq;
+      const run = () => {
+        sjLocalInputDebounce = 0;
+        if (!disposed && bar.isConnected && sjRunSeq === seq && origin === sjGetConvIdFromPath()) {
+          sjRunLocalInSessionSearch(val);
+        }
+      };
+      if (immediate) run();
+      else sjLocalInputDebounce = defer(run, 120);
+    }
+    input.addEventListener('input', () => {
+      if (input.dataset.composing === '1') return;
+      scheduleLocalSearch(input.value, false);
+    });
+    input.addEventListener('compositionstart', () => { invalidateJump(); input.dataset.composing = '1'; });
+    input.addEventListener('compositionend', () => {
+      input.dataset.composing = '0';
+      scheduleLocalSearch(input.value, true);
+    });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.isComposing) return;
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (sjLocalInputDebounce) {
+          cancel(sjLocalInputDebounce);
+          sjLocalInputDebounce = 0;
+          if (!disposed && bar.isConnected) sjRunLocalInSessionSearch(input.value);
+          return;
+        }
+        if (sjMatches.length > 0) {
+          if (sjActiveIdx < 0) {
+            sjFocusMatch(0, true, false);
+          } else {
+            sjStepMatch(ev.shiftKey ? -1 : 1);
+          }
+        } else {
+          sjRunLocalInSessionSearch(input.value);
+        }
+      }
+    });
+
+    const filterWrap = document.createElement('div');
+    filterWrap.className = 'ag-sj-filters';
+    [
+      { key: 'all', label: '全' },
+      { key: 'user', label: '我' },
+      { key: 'agent', label: 'AI' }
+    ].forEach((opt) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'ag-sj-chip';
+      chip.dataset.roleFilter = opt.key;
+      chip.dataset.active = sjRoleFilter === opt.key ? '1' : '0';
+      chip.textContent = opt.label;
+      chip.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjRoleFilter = opt.key;
+        filterWrap.querySelectorAll('.ag-sj-chip').forEach((c) => {
+          c.dataset.active = c.dataset.roleFilter === sjRoleFilter ? '1' : '0';
+        });
+        if (sjQuery) sjRunLocalInSessionSearch(sjQuery);
+      });
+      filterWrap.appendChild(chip);
+    });
+
+    const listBtn = document.createElement('button');
+    listBtn.type = 'button';
+    listBtn.className = 'ag-sj-btn ag-sj-list-toggle';
+    listBtn.title = '展开/收起命中楼层清单';
+    listBtn.textContent = '清单';
+    listBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      sjListExpanded = !sjListExpanded;
+      sjRenderMatchList();
+    });
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'ag-sj-btn ag-sj-copy';
+    copyBtn.title = '复制当前命中正文作引用（并选中文本，可按 Ctrl+L 引用）';
+    copyBtn.textContent = '引用';
+    copyBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      sjCopyActiveQuote();
+    });
+
+    const globalBtn = document.createElement('button');
+    globalBtn.type = 'button';
+    globalBtn.className = 'ag-sj-btn ag-sj-global-btn';
+    globalBtn.title = '跨会话搜索弹窗 (Ctrl+Alt+F)';
+    globalBtn.textContent = '跨窗';
+    globalBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      sjOpenGlobalModal(input.value || sjQuery);
+    });
+
+    bar.classList.add('ag-sj-v2');
+    const headRow = document.createElement('div');
+    headRow.className = 'ag-sj-head-row';
+    headRow.appendChild(input);
+    headRow.appendChild(globalBtn);
+    headRow.appendChild(closeBtn);
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'ag-sj-actions';
+    actionsWrap.appendChild(count);
+    actionsWrap.appendChild(listBtn);
+    actionsWrap.appendChild(copyBtn);
+    actionsWrap.appendChild(prevBtn);
+    actionsWrap.appendChild(nextBtn);
+
+    const ctrlRow = document.createElement('div');
+    ctrlRow.className = 'ag-sj-ctrl-row';
+    ctrlRow.appendChild(filterWrap);
+    ctrlRow.appendChild(actionsWrap);
+
+    const listBox = document.createElement('div');
+    listBox.className = 'ag-sj-list';
+    listBox.style.display = 'none';
+
+    bar.appendChild(headRow);
+    const notice = document.createElement('div');
+    notice.className = 'ag-sj-status';
+    notice.setAttribute('role', 'status');
+    bar.appendChild(notice);
+    bar.appendChild(ctrlRow);
+    bar.appendChild(listBox);
     document.body.appendChild(bar);
     sjPositionBar(bar);
+    sjStartLayoutWatch();
+    frame(() => {
+      if (bar && bar.isConnected) bar.dataset.sjReady = '1';
+    });
     return bar;
+  }
+
+  let sjLocalInputDebounce = 0;
+  let sjGlobalInputDebounce = 0;
+  let sjRoleFilter = 'all';
+  let sjListExpanded = true;
+
+  function sjRenderMatchList() {
+    const bar = document.getElementById(SEARCH_JUMP_BAR_ID);
+    if (!bar) return;
+    const listBox = bar.querySelector('.ag-sj-list');
+    if (!listBox) return;
+    const isSideDock = bar.dataset.dock === 'side';
+    if ((!sjListExpanded && !isSideDock) || sjMatches.length === 0) {
+      listBox.style.display = 'none';
+      listBox.textContent = '';
+      return;
+    }
+    listBox.style.display = 'flex';
+    listBox.textContent = '';
+    const maxRender = Math.min(sjMatches.length, 80);
+    for (let i = 0; i < maxRender; i++) {
+      const m = sjMatches[i];
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'ag-sj-list-item';
+      item.dataset.active = i === sjActiveIdx ? '1' : '0';
+
+      const roleSpan = document.createElement('span');
+      roleSpan.className = 'ag-sj-role';
+      roleSpan.dataset.role = m.role || 'agent';
+      roleSpan.textContent = m.role === 'user' ? '我' : 'AI';
+
+      const snipSpan = document.createElement('span');
+      snipSpan.className = 'ag-sj-snip';
+      snipSpan.textContent = m.preview || sjNormalizeText((m.element && m.element.textContent) || '').slice(0, 60);
+
+      item.appendChild(roleSpan);
+      item.appendChild(snipSpan);
+      if (m.timeLabel) {
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'ag-sj-time';
+        timeSpan.textContent = m.timeLabel;
+        item.appendChild(timeSpan);
+      }
+      item.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjFocusMatch(i, true, false);
+        sjRenderMatchList();
+      });
+      listBox.appendChild(item);
+    }
+  }
+
+  function sjCopyActiveQuote() {
+    if (!sjMatches.length || sjActiveIdx < 0 || !sjMatches[sjActiveIdx]) {
+      showToast('error', '当前没有可引用的命中正文', 2200);
+      return;
+    }
+    const m = sjMatches[sjActiveIdx];
+    const roleLabel = m.role === 'user' ? '人类' : 'AI';
+    const bodyText = sjNormalizeText(m.fullBodyText || (m.msgRoot && m.msgRoot.textContent) || '');
+    const snippetText = bodyText.length > 600 ? bodyText.slice(0, 600) + '…' : bodyText;
+    const quoteText = '> [' + roleLabel + (sjJumpedStep !== null ? ' #' + sjJumpedStep : '') + '] ' + snippetText;
+
+    // 同步选中命中 Range，便于用户顺手按官方 Ctrl+L / Quote
+    if (m.range) {
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(m.range.cloneRange());
+        }
+      } catch (e) {}
+    }
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(quoteText).then(
+        () => showToast('done', '已复制该条正文引用（命中已选中，也可按 Ctrl+L）', 2600),
+        () => showToast('error', '剪贴板写入失败，已为你选中该处正文', 2600)
+      );
+    } else {
+      showToast('done', '已选中该处正文，可按 Ctrl+C 或 Ctrl+L 引用', 2600);
+    }
+  }
+
+  function sjRunLocalInSessionSearch(rawQuery) {
+    invalidateJump();
+    const q = sjNormalizeText(rawQuery);
+    sjQuery = q;
+    sjJumpedStep = null;
+    sjActiveConvId = sjGetConvIdFromPath();
+    if (!q) {
+      sjMatches = [];
+      sjActiveIdx = -1;
+      sjClearHighlights();
+      sjUpdateBar('输入正文关键词', false);
+      sjRenderMatchList();
+      return;
+    }
+    const matches = sjCollectMatches(q, '');
+    sjMatches = matches;
+    sjActiveIdx = -1;
+    if (matches.length > 0) {
+      sjListExpanded = true;
+      // 敲完字只列出清单与高亮计数，不擅自滚屏，等人类点清单或按回车/上下键再跳
+      try {
+        sjClearHighlights();
+        if (window.CSS && CSS.highlights && typeof window.Highlight === 'function') {
+          const allRanges = [];
+          for (let i = 0; i < matches.length; i++) {
+            if (matches[i].range) allRanges.push(matches[i].range);
+          }
+          if (allRanges.length) {
+            const allHl = new Highlight(...allRanges);
+            allHl.priority = 1;
+            CSS.highlights.set(SEARCH_JUMP_HL_ALL, allHl);
+          }
+        }
+      } catch (e) {}
+      sjUpdateBar('共 ' + matches.length + ' 处', true);
+    } else {
+      sjClearHighlights();
+      sjUpdateBar('当前切片正文 0 命中', false);
+    }
+    sjRenderMatchList();
   }
 
   function sjUpdateBar(statusText, showNav) {
     const bar = sjEnsureBar();
-    const label = bar.querySelector('.ag-sj-label');
+    const input = bar.querySelector('.ag-sj-input');
     const count = bar.querySelector('.ag-sj-count');
-    const navBtns = bar.querySelectorAll('.ag-sj-btn:not(.ag-sj-close)');
-    const shortQ = sjQuery.length > 18 ? sjQuery.slice(0, 18) + '…' : sjQuery;
-    if (label) label.textContent = shortQ ? '「' + shortQ + '」' : '搜索定位';
+    const navBtns = bar.querySelectorAll('.ag-sj-btn:not(.ag-sj-close):not(.ag-sj-list-toggle):not(.ag-sj-copy):not(.ag-sj-global-btn)');
+    const copyBtn = bar.querySelector('.ag-sj-copy');
+    const listBtn = bar.querySelector('.ag-sj-list-toggle');
+    if (input && document.activeElement !== input && input.value !== sjQuery) {
+      input.value = sjQuery;
+    }
     if (count) count.textContent = statusText;
     navBtns.forEach((b) => {
       b.disabled = !showNav || sjMatches.length <= 1;
       b.style.display = showNav ? '' : 'none';
     });
+    if (copyBtn) copyBtn.disabled = sjMatches.length === 0;
+    if (listBtn) listBtn.disabled = sjMatches.length === 0;
+    sjRenderMatchList();
     sjPositionBar(bar);
   }
 
@@ -410,7 +897,46 @@
     return score;
   }
 
-  function sjBuildCrossNodeRange(container, needleLow) {
+  function sjIsThinkingOrToolNode(node, stopRoot) {
+    let cur = node && node.nodeType === 3 ? node.parentElement : node;
+    while (cur && cur !== stopRoot && cur !== document.body) {
+      if (cur.hasAttribute) {
+        const tid = String(cur.getAttribute('data-testid') || '').toLowerCase();
+        if (
+          tid.includes('thinking') ||
+          tid.includes('worked-for') ||
+          tid.includes('tool-call') ||
+          tid.includes('tool-output') ||
+          tid.includes('thought') ||
+          tid.includes('collapsible')
+        ) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  /** 建立原文到小写串的逐字符偏移映射，彻底避免 İ 等 Unicode 大小写展开导致 Range 错位 */
+  function sjBuildLowercaseMap(str) {
+    let lower = '';
+    const mapStart = [];
+    const mapEnd = [];
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const lowCh = ch.toLowerCase();
+      for (let k = 0; k < lowCh.length; k++) {
+        lower += lowCh[k];
+        mapStart.push(i);
+        mapEnd.push(i + 1);
+      }
+    }
+    return { lower, mapStart, mapEnd };
+  }
+
+  function sjFindAllMatchesInContainer(container, msgRoot, role, needleLow, snippet) {
+    const out = [];
     try {
       const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
       const segments = [];
@@ -418,149 +944,134 @@
       let tn;
       while ((tn = walker.nextNode())) {
         const val = tn.nodeValue || '';
-        if (!val || sjIsHiddenNode(tn, container)) continue;
+        if (!val || sjIsHiddenNode(tn, container) || sjIsThinkingOrToolNode(tn, container)) continue;
         const start = combined.length;
         combined += val;
         segments.push({ node: tn, start, end: combined.length });
       }
-      const idx = combined.toLowerCase().indexOf(needleLow);
-      if (idx === -1) return null;
-      const endIdx = idx + needleLow.length;
-      let startNode = null;
-      let startOff = 0;
-      let endNode = null;
-      let endOff = 0;
-      for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i];
-        if (!startNode && idx >= seg.start && idx < seg.end) {
-          startNode = seg.node;
-          startOff = idx - seg.start;
+      if (!combined) return out;
+
+      const { lower, mapStart, mapEnd } = sjBuildLowercaseMap(combined);
+      let pos = 0;
+      while ((pos = lower.indexOf(needleLow, pos)) !== -1) {
+        const origStart = mapStart[pos];
+        const origEnd = mapEnd[pos + needleLow.length - 1];
+        let startNode = null;
+        let startOff = 0;
+        let endNode = null;
+        let endOff = 0;
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          if (!startNode && origStart >= seg.start && origStart < seg.end) {
+            startNode = seg.node;
+            startOff = origStart - seg.start;
+          }
+          if (origEnd > seg.start && origEnd <= seg.end) {
+            endNode = seg.node;
+            endOff = origEnd - seg.start;
+            break;
+          }
         }
-        if (endIdx > seg.start && endIdx <= seg.end) {
-          endNode = seg.node;
-          endOff = endIdx - seg.start;
-          break;
+        if (startNode && endNode) {
+          const range = document.createRange();
+          range.setStart(startNode, startOff);
+          range.setEnd(endNode, endOff);
+          const rect = range.getBoundingClientRect();
+          if (rect.width > 0 || rect.height > 0) {
+            const ctxStart = Math.max(0, origStart - 28);
+            const ctxEnd = Math.min(combined.length, origEnd + 42);
+            const preview = sjNormalizeText(combined.slice(ctxStart, ctxEnd));
+            const score =
+              sjScoreWithSnippet(preview, snippet) +
+              Math.round(sjScoreWithSnippet(combined, snippet) * 0.35);
+            out.push({
+              type: 'range',
+              range,
+              element: startNode.parentElement || container,
+              msgRoot,
+              role,
+              preview,
+              fullBodyText: combined,
+              score
+            });
+          }
         }
+        pos += Math.max(1, needleLow.length);
       }
-      if (!startNode || !endNode) return null;
-      const range = document.createRange();
-      range.setStart(startNode, startOff);
-      range.setEnd(endNode, endOff);
-      const rect = range.getBoundingClientRect();
-      if (rect.width > 0 || rect.height > 0) return range;
     } catch (e) {}
-    return null;
+    return out;
   }
 
-  function sjCollectMatches(query, snippet, allowMultiTokenFallback) {
+  function sjExtractTurnTime(msgRoot) {
+    if (!msgRoot) return '';
+    const turn =
+      (msgRoot.closest && (msgRoot.closest('.flex.items-start') || msgRoot.closest('[data-turn-content]') || msgRoot.closest('[data-testid="user-input-step"]'))) ||
+      msgRoot.parentElement ||
+      msgRoot;
+    if (!turn) return '';
+    const candidates = turn.querySelectorAll('time, span, div');
+    const timeRe = /^(\d+\s*(秒|分钟|小时|天|周|个月|年)前|\d+\s*[smhdw]\s*ago|刚刚|just\s+now|(今天|昨天)?\s*\d{1,2}:\d{2})$/i;
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (el.children.length > 0) continue;
+      const t = sjNormalizeText(el.textContent || '');
+      if (t && t.length <= 16 && timeRe.test(t)) {
+        return t;
+      }
+    }
+    return '';
+  }
+
+  function sjCollectMatches(query, snippet) {
     const conv = document.querySelector('[data-testid="conversation-view"]');
     if (!conv) return [];
     const msgRoots = Array.from(conv.querySelectorAll('[data-testid="user-message"], [data-testid="agent-response"]'));
-    const roots = msgRoots.length ? msgRoots : [conv];
+    // 严格只搜已确认的人类提问和 AI 回复正文，无消息节点时直接返回空，绝不退回整页或折叠思考区
+    if (msgRoots.length === 0) return [];
     const cleanQ = sjNormalizeText(query);
     if (!cleanQ) return [];
     const exactNeedle = cleanQ.toLowerCase();
 
-    function scanRootsForNeedle(needle, rootFilterFn) {
-      const found = [];
-      for (let rIdx = 0; rIdx < roots.length; rIdx++) {
-        const root = roots[rIdx];
-        if (!root || !root.isConnected || sjIsHiddenNode(root, conv)) continue;
-        const rootText = root.textContent || '';
-        const rootLow = rootText.toLowerCase();
-        if (rootFilterFn && !rootFilterFn(rootLow)) continue;
-        if (!rootLow.includes(needle)) continue;
+    const results = [];
+    for (let rIdx = 0; rIdx < msgRoots.length; rIdx++) {
+      const root = msgRoots[rIdx];
+      if (!root || !root.isConnected || sjIsHiddenNode(root, conv)) continue;
+      const role = root.getAttribute('data-testid') === 'user-message' ? 'user' : 'agent';
+      if (sjRoleFilter !== 'all' && sjRoleFilter !== role) continue;
 
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-        let tn;
-        while ((tn = walker.nextNode())) {
-          const val = tn.nodeValue || '';
-          if (!val.trim() || sjIsHiddenNode(tn, root)) continue;
-          const low = val.toLowerCase();
-          let pos = 0;
-          while ((pos = low.indexOf(needle, pos)) !== -1) {
-            try {
-              const range = document.createRange();
-              range.setStart(tn, pos);
-              range.setEnd(tn, pos + needle.length);
-              const rect = range.getBoundingClientRect();
-              if (rect.width > 0 || rect.height > 0) {
-                const startCtx = Math.max(0, pos - 60);
-                const localCtx = val.slice(startCtx, pos + needle.length + 60);
-                const score = sjScoreWithSnippet(localCtx, snippet) + Math.round(sjScoreWithSnippet(rootText, snippet) * 0.35);
-                found.push({
-                  type: 'range',
-                  range,
-                  element: tn.parentElement || root,
-                  msgRoot: root,
-                  score
-                });
-              }
-            } catch (e) {}
-            pos += Math.max(1, needle.length);
-          }
-        }
+      const timeLabel = sjExtractTurnTime(root);
+      // 人类消息仅扫描 [data-testid="user-message-content"] 正文，彻底剥离外侧「2 天前」时间戳节点
+      const scanTarget =
+        role === 'user'
+          ? (root.querySelector('[data-testid="user-message-content"]') || root.querySelector('[data-testid="user-message-bubble"]') || root)
+          : root;
+
+      const bodyHits = sjFindAllMatchesInContainer(scanTarget, root, role, exactNeedle, snippet);
+      for (let h = 0; h < bodyHits.length; h++) {
+        bodyHits[h].timeLabel = timeLabel;
+        results.push(bodyHits[h]);
       }
-      return found;
-    }
 
-    let results = scanRootsForNeedle(exactNeedle, null);
-
-    if (results.length === 0) {
-      const blkSel = '[data-testid="planner-response-text"], [data-testid="user-message-content"], [data-testid="step-plan-chip"], p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, td, th, .ag-sent-paste-card';
-      for (let rIdx = 0; rIdx < roots.length; rIdx++) {
-        const root = roots[rIdx];
-        if (!root || !root.isConnected || sjIsHiddenNode(root, conv)) continue;
-        const normRoot = sjNormalizeText(root.textContent || '').toLowerCase();
-        if (!normRoot.includes(exactNeedle)) continue;
-        const blocks = Array.from(root.querySelectorAll(blkSel));
-        let hitBlock = null;
-        for (let b = 0; b < blocks.length; b++) {
-          const blk = blocks[b];
-          if (sjIsHiddenNode(blk, root)) continue;
-          if (sjNormalizeText(blk.textContent || '').toLowerCase().includes(exactNeedle)) {
-            hitBlock = blk;
-            break;
-          }
-        }
-        const targetEl = hitBlock || root;
-        const crossRange = sjBuildCrossNodeRange(targetEl, exactNeedle);
-        results.push({
-          type: crossRange ? 'range' : 'element',
-          range: crossRange,
-          element: targetEl,
-          msgRoot: root,
-          score: sjScoreWithSnippet(targetEl.textContent || '', snippet) + Math.round(sjScoreWithSnippet(normRoot, snippet) * 0.35)
-        });
-      }
-    }
-
-    // 兼容 agy-paste-card 折叠的历史长文本气泡
-    if (results.length === 0) {
-      const hiddenSrcs = Array.from(conv.querySelectorAll('[data-ag-paste-src-hidden="1"]'));
-      for (let h = 0; h < hiddenSrcs.length; h++) {
-        const srcEl = hiddenSrcs[h];
-        const rawTxt = srcEl.textContent || '';
-        if (!rawTxt.toLowerCase().includes(exactNeedle)) continue;
-        const bubble = srcEl.closest('[data-testid="user-message-bubble"], [data-testid="user-message"]') || srcEl.parentElement;
-        const card = (bubble && bubble.querySelector('.ag-sent-paste-card')) || bubble;
-        if (card) {
+      // 兼容 agy-paste-card 折叠长文本气泡（仅限人类正文气泡内部隐藏源文本）
+      if (role === 'user') {
+        const hiddenSrcs = Array.from(root.querySelectorAll('[data-ag-paste-src-hidden="1"]'));
+        for (let h = 0; h < hiddenSrcs.length; h++) {
+          const srcEl = hiddenSrcs[h];
+          const rawTxt = srcEl.textContent || '';
+          if (!rawTxt.toLowerCase().includes(exactNeedle)) continue;
+          const card = root.querySelector('.ag-sent-paste-card') || root;
           results.push({
             type: 'element',
             range: null,
             element: card,
-            msgRoot: card.closest('[data-testid="user-message"]') || card,
+            msgRoot: root,
+            role: 'user',
+            preview: '[折叠长文本] ' + sjNormalizeText(rawTxt).slice(0, 56),
+            fullBodyText: rawTxt,
+            timeLabel,
             score: sjScoreWithSnippet(rawTxt, snippet)
           });
         }
-      }
-    }
-
-    if (results.length === 0 && allowMultiTokenFallback) {
-      const tokens = exactNeedle.split(/\s+/).filter((t) => t.length >= 2);
-      if (tokens.length > 1) {
-        const longest = tokens.slice().sort((a, b) => b.length - a.length)[0];
-        results = scanRootsForNeedle(longest, (rootLow) => tokens.every((tk) => rootLow.includes(tk)));
       }
     }
 
@@ -612,18 +1123,19 @@
       void pulseTarget.offsetWidth;
       pulseTarget.classList.add(SEARCH_JUMP_PULSE_CLS);
       sjPulseEl = pulseTarget;
-      sjPulseTimer = setTimeout(() => {
+      sjPulseTimer = defer(() => {
         if (sjPulseEl) {
           try { sjPulseEl.classList.remove(SEARCH_JUMP_PULSE_CLS); } catch (e) {}
           sjPulseEl = null;
         }
         sjPulseTimer = 0;
-      }, 2200);
+      }, 4800);
     }
   }
 
   function sjScrollToMatch(match, smooth) {
     if (!match) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) smooth = false;
     const scroller = sjGetConversationScroller();
     let targetRect = null;
     try {
@@ -669,7 +1181,7 @@
       const convSnap = sjActiveConvId;
       sjUserScrolled = false;
       [260, 680, 1350].forEach((delay) => {
-        setTimeout(() => {
+        defer(() => {
           if (disposed || sjRunSeq !== seqSnap || sjActiveIdx !== idxSnap || sjUserScrolled) return;
           if (convSnap && sjGetConvIdFromPath() !== convSnap) {
             sjCloseBar(true);
@@ -696,10 +1208,15 @@
 
   function sjStepMatch(delta) {
     if (!sjMatches.length) return;
+    if (sjActiveIdx < 0) {
+      sjFocusMatch(delta >= 0 ? 0 : sjMatches.length - 1, true, false);
+      return;
+    }
+    // 防 React 局部重绘/图片加载导致旧 Range 节点脱钩，脱钩时自动重扫一次当前切片
     const sample = sjMatches[sjActiveIdx] || sjMatches[0];
     const detached = sample && ((sample.range && !sample.range.startContainer?.isConnected) || (sample.element && !sample.element.isConnected));
     if (detached && sjQuery) {
-      const refreshed = sjCollectMatches(sjQuery, '', false);
+      const refreshed = sjCollectMatches(sjQuery, '');
       if (refreshed.length) {
         sjMatches = refreshed;
       } else {
@@ -727,6 +1244,7 @@
   function sjFindLoadOlderBtn() {
     const conv = document.querySelector('[data-testid="conversation-view"]');
     if (!conv) return null;
+    // 严格仅认官方历史分页专用控件，禁止泛文字匹配（防止误点普通「重试」按钮）
     const directOlder = conv.querySelector('[data-testid="load-older-messages-button"]');
     if (directOlder && !directOlder.disabled) {
       const dTxt = sjNormalizeText(directOlder.textContent || '');
@@ -737,23 +1255,11 @@
       const pTxt = sjNormalizeText(pillBtn.textContent || '');
       if (pTxt && !/no more older|没有更多/i.test(pTxt)) return pillBtn;
     }
-    const btns = Array.from(conv.querySelectorAll('button'));
-    for (let i = 0; i < btns.length; i++) {
-      const b = btns[i];
-      if (!b || b.disabled) continue;
-      if (b.closest('#antigravity\\.agentSidePanelInputBox, [data-testid="agent-input-box"]')) continue;
-      const txt = sjNormalizeText(b.textContent || '');
-      if (!txt) continue;
-      if (/no more older|没有更多/i.test(txt)) continue;
-      if (/load older|load more|retry|加载更早|加载更多|更早消息|重试/i.test(txt)) {
-        return b;
-      }
-    }
     return null;
   }
 
   function sjSleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise((resolve) => defer(resolve, ms));
   }
 
   async function sjTryLoadOlderBatch(seq, lockedConvId) {
@@ -819,6 +1325,7 @@
   }
 
   async function sjTeleportToStep(stepIndex, seq, lockedConvId, forceOffset) {
+    // 跨会话刚切换时 paginationRef 可能晚挂载，强校验 conversationId 防止误拿旧会话引用
     let ctxInfo = null;
     const waitPagStart = Date.now();
     while (Date.now() - waitPagStart < 3000) {
@@ -838,8 +1345,9 @@
     const inCurrentSlice =
       typeof forceOffset !== 'number' &&
       typeof ctxInfo.startIndex === 'number' &&
+      typeof ctxInfo.endIndexExclusive === 'number' &&
       stepIndex >= ctxInfo.startIndex &&
-      (ctxInfo.endIndexExclusive === null || stepIndex < ctxInfo.endIndexExclusive);
+      stepIndex < ctxInfo.endIndexExclusive;
     if (inCurrentSlice) {
       return true;
     }
@@ -847,11 +1355,12 @@
     const targetStart = Math.max(0, stepIndex - offset);
     sjUpdateBar('跳转至 #' + stepIndex + '…', false);
     try {
-      await ctxInfo.pagination.navigateTo(targetStart);
+      await bounded(() => ctxInfo.pagination.navigateTo(targetStart), 4500, 'jump');
     } catch (e) {
       return false;
     }
 
+    // 等待切片更新包含 stepIndex 且 DOM 渲染完成
     const startTs = Date.now();
     while (Date.now() - startTs < 5000) {
       if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) return false;
@@ -860,7 +1369,7 @@
         cur &&
         typeof cur.startIndex === 'number' &&
         stepIndex >= cur.startIndex &&
-        (cur.endIndexExclusive === null || stepIndex < cur.endIndexExclusive)
+        (Number.isInteger(cur.endIndexExclusive) && stepIndex < cur.endIndexExclusive)
       ) {
         if (cur.stopAutoScroll) {
           try { cur.stopAutoScroll(); } catch (e) {}
@@ -881,9 +1390,15 @@
 
   async function sjExecutePendingJump(pending) {
     if (!pending || !pending.query) return;
+    if (disposed) return;
+    cancel(sjLocalInputDebounce);
+    sjLocalInputDebounce = 0;
 
     const seq = ++sjRunSeq;
     sjQuery = pending.query;
+    sjRoleFilter = 'all';
+    const existingBar = document.getElementById(SEARCH_JUMP_BAR_ID);
+    if (existingBar) existingBar.querySelectorAll('.ag-sj-chip').forEach(el => { el.dataset.active = el.dataset.roleFilter === 'all' ? '1' : '0'; });
     sjMatches = [];
     sjActiveIdx = -1;
     sjJumpedStep = null;
@@ -898,6 +1413,7 @@
     sjClearHighlights();
     sjUpdateBar('定位中…', false);
 
+    // 1. 复用点击瞬间已预取的步号 Promise（或现场查询），并行等待路由和消息 DOM 就绪
     const stepPromise = pending.stepPromise || sjFetchMatchedStep(pending.query, pending.targetId, pending.snippet);
 
     const waitStart = Date.now();
@@ -921,14 +1437,16 @@
     sjLastConvId = lockedConvId;
     sjLastHref = location.href;
 
-    const rpcHit = await Promise.race([stepPromise, sjSleep(3800).then(() => null)]);
+    // 拿到后端精确 matchedStepIndex 与完整 snippet
+    let rpcHit = null;
+    try { rpcHit = await bounded(() => stepPromise, 3800, 'jump'); } catch (e) {}
     if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) {
       if (sjRunSeq === seq) sjCloseBar(false);
       return;
     }
 
     const bestSnippet = (rpcHit && rpcHit.snippet) || pending.snippet || '';
-    const matchedStep = rpcHit && typeof rpcHit.stepIndex === 'number' ? rpcHit.stepIndex : null;
+    const matchedStep = rpcHit && Number.isInteger(rpcHit.stepIndex) && rpcHit.stepIndex >= 0 ? rpcHit.stepIndex : null;
     if (matchedStep !== null) {
       sjJumpedStep = matchedStep;
     }
@@ -941,6 +1459,7 @@
         return;
       }
     } else {
+      // 无精确步号时，先等官方切会话滚底动画落稳
       await sjSleep(240);
       if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) {
         if (sjRunSeq === seq) sjCloseBar(false);
@@ -948,8 +1467,9 @@
       }
     }
 
-    let matches = sjCollectMatches(pending.query, bestSnippet, false);
+    let matches = sjCollectMatches(pending.query, bestSnippet);
     if (matches.length === 0) {
+      // 冷加载新会话切片时 DOM 可能分帧渲染，最多轮询 1200ms 见词即停
       const settleStart = Date.now();
       while (Date.now() - settleStart < 1200 && matches.length === 0) {
         await sjSleep(150);
@@ -957,42 +1477,33 @@
           if (sjRunSeq === seq) sjCloseBar(false);
           return;
         }
-        matches = sjCollectMatches(pending.query, bestSnippet, false);
+        matches = sjCollectMatches(pending.query, bestSnippet);
       }
     }
 
+    // 摘要只用于对精确命中排序。邻近的其他文字不能替代用户查询。
     if (matches.length === 0 && matchedStep !== null && !teleported) {
       await sjSleep(250);
       teleported = await sjTeleportToStep(matchedStep, seq, lockedConvId, 6);
       if (teleported) {
-        matches = sjCollectMatches(pending.query, bestSnippet, true);
+        matches = sjCollectMatches(pending.query, bestSnippet);
       }
     }
 
     if (matches.length === 0 && matchedStep !== null && teleported) {
-      matches = sjCollectMatches(pending.query, bestSnippet, true);
+      matches = sjCollectMatches(pending.query, bestSnippet);
       if (matches.length === 0) {
         const widened = await sjTeleportToStep(matchedStep, seq, lockedConvId, 28);
         if (widened) {
-          matches = sjCollectMatches(pending.query, bestSnippet, true);
-        }
-      }
-      if (matches.length === 0 && bestSnippet) {
-        const cleanSnip = sjStripMarkdown(bestSnippet);
-        const segs = cleanSnip
-          .split(/[\s,，。！？!?；;：:、|/()（）[\]{}"'“”‘’]+/)
-          .filter((s) => s.length >= 6 && s.length <= 24)
-          .sort((a, b) => b.length - a.length);
-        if (segs.length > 0) {
-          matches = sjCollectMatches(segs[0], bestSnippet, false);
+          matches = sjCollectMatches(pending.query, bestSnippet);
         }
       }
     }
-
     if (matches.length === 0 && matchedStep === null) {
+      const deadline = Date.now() + 12000;
       let emptyStreak = 0;
       let batch = 0;
-      while (matches.length === 0) {
+      while (matches.length === 0 && batch < 8 && Date.now() < deadline) {
         if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) {
           if (sjRunSeq === seq) sjCloseBar(false);
           return;
@@ -1006,7 +1517,7 @@
           if (sjRunSeq === seq) sjCloseBar(false);
           return;
         }
-        matches = sjCollectMatches(pending.query, bestSnippet, false);
+        matches = sjCollectMatches(pending.query, bestSnippet);
         if (matches.length > 0 || stepRes.noMore) break;
         if (stepRes.loaded) {
           emptyStreak = 0;
@@ -1017,38 +1528,515 @@
       }
     }
 
-    if (disposed || sjRunSeq !== seq || sjGetConvIdFromPath() !== lockedConvId) {
-      if (sjRunSeq === seq) sjCloseBar(false);
-      return;
-    }
-
-    if (matches.length === 0) {
-      matches = sjCollectMatches(pending.query, bestSnippet, true);
-    }
-
+    if (disposed || sjRunSeq !== seq || sjQuery !== pending.query || sjGetConvIdFromPath() !== lockedConvId) return;
     if (matches.length > 0) {
       sjMatches = matches;
       const bestIdx = sjPickBestIndex(matches);
       sjFocusMatch(bestIdx, true, true);
-    } else if (teleported && matchedStep !== null) {
-      const convNow = document.querySelector('[data-testid="conversation-view"]');
-      const foldAnchor = convNow && convNow.querySelector('[data-testid="thinking-collapsible-trigger"], [data-testid="worked-for-collapsible"], [data-testid="agent-response"], [data-testid="user-message"]');
-      if (foldAnchor) {
-        sjScrollToMatch({ type: 'element', range: null, element: foldAnchor }, true);
+      if (pending.fromGlobalModal) {
+        sjListExpanded = true;
+        sjRenderMatchList();
       }
-      sjUpdateBar('已定位至 #' + matchedStep + '（可能在折叠工具/思考块内）', false);
+    } else if (teleported && matchedStep !== null) {
+      // 严禁把折叠思考/工具块冒充成正文定位结果，诚实报告未确认正文命中
+      sjUpdateBar('已到附近 (#' + matchedStep + ')，未确认正文命中', false);
+      if (pending.fromGlobalModal) {
+        sjListExpanded = true;
+        sjRenderMatchList();
+      }
     } else {
       sjUpdateBar('未在正文消息中找到该词', false);
-      setTimeout(() => {
-        if (sjRunSeq === seq && sjMatches.length === 0) {
-          sjCloseBar(false);
-        }
-      }, 3200);
+      if (pending.fromGlobalModal) {
+        sjListExpanded = true;
+        sjRenderMatchList();
+      } else {
+        defer(() => {
+          if (sjRunSeq === seq && sjQuery === pending.query && sjMatches.length === 0) {
+            sjCloseBar(false);
+          }
+        }, 3200);
+      }
     }
+  }
+
+  // ---- v2.1 多会话独立搜索弹窗（选中先跳对应会话，再保持侧栏展开继续本窗搜） ----
+  const SJ_GLOBAL_BACKDROP_ID = 'ag-sj-global-backdrop';
+  let sjGlobalScope = 'all';
+  let sjGlobalResults = [];
+  let sjGlobalActiveIdx = -1;
+  let sjGlobalSeq = 0;
+  let sjGlobalQuery = '';
+
+  function sjCloseGlobalModal() {
+    cancel(sjGlobalInputDebounce);
+    sjGlobalInputDebounce = 0;
+    stopRequests('global');
+    const previous = returnFocus;
+    returnFocus = null;
+    sjGlobalSeq += 1;
+    const bd = document.getElementById(SJ_GLOBAL_BACKDROP_ID);
+    if (bd) bd.remove();
+    if (!disposed && previous && previous.isConnected && previous.focus) previous.focus();
+  }
+
+  function sjNavigateToConversation(targetId) {
+    if (!validId(targetId)) return false;
+    const targetPath = '/c/' + targetId;
+    const link = document.querySelector('a[href="' + targetPath + '"]');
+    if (link && typeof link.click === 'function') {
+      link.click();
+      return true;
+    }
+    try {
+      window.history.pushState({}, '', targetPath);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function sjAppendHighlightedSnippet(parentEl, text, needle) {
+    const clean = sjNormalizeText(sjStripMarkdown(text || ''));
+    if (!clean) {
+      parentEl.textContent = '暂无正文摘要，可跳转后在侧栏继续搜索';
+      return;
+    }
+    const q = sjNormalizeText(needle).toLowerCase();
+    const { lower, mapStart, mapEnd } = sjBuildLowercaseMap(clean);
+    const first = q ? lower.indexOf(q) : -1;
+    const start = first >= 0 ? Math.max(0, mapStart[first] - 36) : 0;
+    const end = Math.min(clean.length, start + 180);
+    let cursor = start;
+    if (start > 0) parentEl.appendChild(document.createTextNode('…'));
+    for (let i = first; i >= 0 && mapStart[i] < end; i = lower.indexOf(q, i + q.length)) {
+      const a = mapStart[i], b = mapEnd[i + q.length - 1];
+      if (b > end) break;
+      if (a < cursor) continue;
+      if (a > cursor) parentEl.appendChild(document.createTextNode(clean.slice(cursor, a)));
+      const mark = document.createElement('mark');
+      mark.textContent = clean.slice(a, b);
+      parentEl.appendChild(mark);
+      cursor = b;
+    }
+    if (cursor < end) parentEl.appendChild(document.createTextNode(clean.slice(cursor, end)));
+    if (end < clean.length) parentEl.appendChild(document.createTextNode('…'));
+  }
+
+  function sjRenderGlobalResults(statusMsg) {
+    const bd = document.getElementById(SJ_GLOBAL_BACKDROP_ID);
+    if (!bd) return;
+    const statusEl = bd.querySelector('.ag-sj-gm-status');
+    const listEl = bd.querySelector('.ag-sj-gm-list');
+    if (statusEl && typeof statusMsg === 'string') {
+      statusEl.textContent = statusMsg;
+    }
+    if (!listEl) return;
+    listEl.textContent = '';
+
+    if (sjGlobalResults.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ag-sj-gm-empty';
+      empty.textContent = statusMsg || '输入关键词开始检索';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    const curConvId = sjGetConvIdFromPath();
+    for (let i = 0; i < sjGlobalResults.length; i++) {
+      const item = sjGlobalResults[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ag-sj-gm-item';
+      btn.dataset.idx = String(i);
+      btn.dataset.active = i === sjGlobalActiveIdx ? '1' : '0';
+
+      const top = document.createElement('div');
+      top.className = 'ag-sj-gm-top';
+
+      const title = document.createElement('span');
+      title.className = 'ag-sj-gm-title';
+      title.textContent = item.title || ('会话 ' + item.targetId.slice(0, 8));
+      top.appendChild(title);
+
+      if (curConvId && item.targetId === curConvId) {
+        const curTag = document.createElement('span');
+        curTag.className = 'ag-sj-gm-tag';
+        curTag.dataset.kind = 'current';
+        curTag.textContent = '当前窗';
+        top.appendChild(curTag);
+      }
+      if (item.isArchived) {
+        const arcTag = document.createElement('span');
+        arcTag.className = 'ag-sj-gm-tag';
+        arcTag.dataset.kind = 'archived';
+        arcTag.textContent = '归档';
+        top.appendChild(arcTag);
+      }
+      if (item.isSideQuestion) {
+        const sideTag = document.createElement('span');
+        sideTag.className = 'ag-sj-gm-tag';
+        sideTag.dataset.kind = 'side';
+        sideTag.textContent = '侧问';
+        top.appendChild(sideTag);
+      }
+      if (typeof item.stepIndex === 'number') {
+        const stepTag = document.createElement('span');
+        stepTag.className = 'ag-sj-gm-tag';
+        stepTag.textContent = '#' + item.stepIndex;
+        top.appendChild(stepTag);
+      }
+
+      const bodyRow = document.createElement('div');
+      bodyRow.className = 'ag-sj-gm-body-row';
+
+      const snip = document.createElement('div');
+      snip.className = 'ag-sj-gm-snip';
+      sjAppendHighlightedSnippet(snip, item.snippet, sjGlobalQuery);
+      bodyRow.appendChild(snip);
+      btn.appendChild(top);
+      btn.appendChild(bodyRow);
+      btn.addEventListener('click', () => sjSetGlobalActiveIdx(i, false));
+      btn.addEventListener('dblclick', () => {
+        if (sjGlobalResults[i] === item && !sjGlobalInputDebounce) sjSelectGlobalItem(item);
+      });
+      listEl.appendChild(btn);
+    }
+  }
+
+  function sjSetGlobalActiveIdx(idx, scroll) {
+    if (sjGlobalResults.length === 0) {
+      sjGlobalActiveIdx = -1;
+      return;
+    }
+    sjGlobalActiveIdx = ((idx % sjGlobalResults.length) + sjGlobalResults.length) % sjGlobalResults.length;
+    const bd = document.getElementById(SJ_GLOBAL_BACKDROP_ID);
+    if (!bd) return;
+    const items = bd.querySelectorAll('.ag-sj-gm-item');
+    for (let i = 0; i < items.length; i++) {
+      const isAct = i === sjGlobalActiveIdx;
+      items[i].dataset.active = isAct ? '1' : '0';
+      if (isAct && scroll) {
+        try { items[i].scrollIntoView({ block: 'nearest' }); } catch (e) {}
+      }
+    }
+  }
+
+  function sjSelectGlobalItem(item) {
+    if (!item || !item.targetId) return;
+    const q = sjGlobalQuery;
+    invalidateJump();
+    sjCloseGlobalModal();
+    const validStep = Number.isInteger(item.stepIndex) && item.stepIndex >= 0 ? item.stepIndex : null;
+    const pending = {
+      query: q,
+      snippet: item.snippet || '',
+      targetId: item.targetId,
+      stepIndex: validStep,
+      stepPromise:
+        validStep !== null
+          ? Promise.resolve({ stepIndex: validStep, snippet: item.snippet || '' })
+          : sjFetchMatchedStep(q, item.targetId, item.snippet || ''),
+      createdAt: Date.now(),
+      fromGlobalModal: true
+    };
+
+    const curConvId = sjGetConvIdFromPath();
+    if (curConvId && curConvId === item.targetId) {
+      const bar = sjEnsureBar();
+      const input = bar.querySelector('.ag-sj-input');
+      if (input) input.value = q;
+      sjListExpanded = true;
+      sjExecutePendingJump(pending);
+      return;
+    }
+
+    sjSchedulePending(pending);
+    if (!sjNavigateToConversation(item.targetId)) {
+      invalidateJump();
+      sjUpdateBar('无法切换会话，请从侧栏打开后重试', false);
+    }
+  }
+
+  function validId(value) {
+    const match = String(value || '').match(SEARCH_JUMP_UUID_RE);
+    return !!match && match[0] === value;
+  }
+
+  function sjBuildSidebarTitleMap() {
+    const map = new Map();
+    const links = document.querySelectorAll('a[href*="/c/"]');
+    for (let i = 0; i < links.length; i++) {
+      const a = links[i];
+      const href = String(a.getAttribute('href') || '');
+      const m = href.match(SEARCH_JUMP_UUID_RE);
+      if (!m) continue;
+      const cid = m[0].toLowerCase();
+      const t = sjNormalizeText(a.getAttribute('aria-label') || a.getAttribute('title') || a.textContent || '');
+      if (t) {
+        map.set(cid, t);
+      }
+    }
+    return map;
+  }
+
+  let returnFocus = null;
+  let globalStatus = '';
+  let globalBusy = false;
+  async function sjRunGlobalSearch(rawQuery) {
+    cancel(sjGlobalInputDebounce);
+    sjGlobalInputDebounce = 0;
+    stopRequests('global');
+    const seq = ++sjGlobalSeq;
+    const q = sjNormalizeText(rawQuery);
+    sjGlobalQuery = q;
+    sjGlobalResults = [];
+    sjGlobalActiveIdx = -1;
+    globalBusy = false;
+    const report = message => {
+      globalStatus = message;
+      sjRenderGlobalResults(message);
+    };
+    if (!q) return report('输入关键词开始检索');
+    const rpc = sjFindRpcClient();
+    if (!rpc) return report('无法连接会话检索，请稍后重试');
+    globalBusy = true;
+    report('搜索中…');
+    const scopes = sjGlobalScope === 'all' ? [false, true] : [sjGlobalScope === 'archived'];
+    const batches = await Promise.allSettled(scopes.map(archived => bounded(async () => {
+      const params = { query: q, limit: 150 };
+      if (archived) params.filters = { archivedOnly: true };
+      const response = await rpc.searchConversations(params);
+      if (!response || !Array.isArray(response.results)) throw new Error('invalid response');
+      return response.results;
+    }, 6000, 'global')));
+    if (disposed || seq !== sjGlobalSeq) return;
+    globalBusy = false;
+    const errors = batches.filter(x => x.status === 'rejected').length;
+    if (errors) sjCachedRpc = null;
+    if (errors === batches.length) return report('搜索失败，请检查连接后重试');
+    const titles = sjBuildSidebarTitleMap();
+    const byId = new Map();
+    batches.forEach((batch, index) => {
+      if (batch.status !== 'fulfilled') return;
+      for (const r of batch.value) {
+        if (!r) continue;
+        const targetId = String(r.sideQuestionCascadeId || r.cascadeId || '').toLowerCase();
+        if (!validId(targetId)) continue;
+        const step = r.matchedStepIndex;
+        const hit = {
+          targetId, isArchived: scopes[index], isSideQuestion: !!r.sideQuestionCascadeId,
+          title: sjNormalizeText(r.title || r.summary || r.conversationTitle || titles.get(targetId) || ''),
+          snippet: String(r.snippet || r.matchedText || '').trim(),
+          stepIndex: Number.isInteger(step) && step >= 0 ? step : null
+        };
+        const old = byId.get(targetId);
+        if (!old) byId.set(targetId, hit);
+        else {
+          if (!old.title) old.title = hit.title;
+          if (old.stepIndex === null && hit.stepIndex !== null) {
+            old.stepIndex = hit.stepIndex;
+            old.snippet = hit.snippet;
+          }
+          if (!old.snippet) old.snippet = hit.snippet;
+        }
+      }
+    });
+    sjGlobalResults = Array.from(byId.values());
+    sjGlobalActiveIdx = sjGlobalResults.length ? 0 : -1;
+    const count = sjGlobalResults.length;
+    report((errors ? '部分搜索失败，可重试 · ' : '') + (count ? '命中 ' + count + ' 个会话' : '未找到匹配的会话'));
+  }
+
+  function sjOpenGlobalModal(initialQuery) {
+    let bd = document.getElementById(SJ_GLOBAL_BACKDROP_ID);
+    if (bd && bd.isConnected) {
+      const existingInput = bd.querySelector('.ag-sj-gm-input');
+      if (existingInput) {
+        if (typeof initialQuery === 'string' && initialQuery.trim() && existingInput.value !== initialQuery.trim()) {
+          existingInput.value = initialQuery.trim();
+          sjRunGlobalSearch(existingInput.value);
+        }
+        existingInput.focus();
+        existingInput.select();
+      }
+      return;
+    }
+
+    returnFocus = document.activeElement;
+    bd = document.createElement('div');
+    bd.id = SJ_GLOBAL_BACKDROP_ID;
+    bd.setAttribute('data-find-ignore', '1');
+    bd.addEventListener('click', (ev) => {
+      if (ev.target === bd) sjCloseGlobalModal();
+    });
+
+    const modal = document.createElement('div');
+    modal.id = 'ag-sj-global-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', '跨会话搜索');
+
+    const head = document.createElement('div');
+    head.className = 'ag-sj-gm-head';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ag-sj-gm-input';
+    input.placeholder = '跨会话搜关键词（不自动跳，选中后跳转并展开侧栏继续精搜）';
+    input.value = sjNormalizeText(initialQuery || sjQuery || sjGlobalQuery || '');
+
+    const triggerSearch = (immediate) => {
+      sjGlobalSeq++;
+      stopRequests('global');
+      sjGlobalResults = [];
+      sjGlobalActiveIdx = -1;
+      globalBusy = false;
+      sjRenderGlobalResults('搜索中…');
+      if (sjGlobalInputDebounce) {
+        cancel(sjGlobalInputDebounce);
+        sjGlobalInputDebounce = 0;
+      }
+      if (immediate) {
+        if (!disposed && bd.isConnected) sjRunGlobalSearch(input.value);
+        return;
+      }
+      sjGlobalInputDebounce = defer(() => {
+        sjGlobalInputDebounce = 0;
+        if (!disposed && bd.isConnected) sjRunGlobalSearch(input.value);
+      }, 220);
+    };
+    input.addEventListener('input', () => {
+      if (input.dataset.composing === '1') return;
+      triggerSearch(false);
+    });
+    input.addEventListener('compositionstart', () => {
+      input.dataset.composing = '1';
+      cancel(sjGlobalInputDebounce);
+      sjGlobalInputDebounce = 0;
+      sjGlobalSeq++;
+      stopRequests('global');
+      globalBusy = false;
+    });
+    input.addEventListener('compositionend', () => {
+      input.dataset.composing = '0';
+      triggerSearch(true);
+    });
+    modal.addEventListener('keydown', (ev) => {
+      if (ev.isComposing) return;
+      if (input.dataset.composing === '1') return;
+      if (ev.key === 'Tab') {
+        const focusable = Array.from(modal.querySelectorAll('input,button:not(:disabled)'));
+        const pos = focusable.indexOf(document.activeElement);
+        if (focusable.length && (pos < 0 || (ev.shiftKey ? pos === 0 : pos === focusable.length - 1))) {
+          ev.preventDefault();
+          focusable[ev.shiftKey ? focusable.length - 1 : 0].focus();
+        }
+        return;
+      }
+      const row = ev.target.closest && ev.target.closest('.ag-sj-gm-item');
+      if (ev.target !== input && !row) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjSetGlobalActiveIdx(sjGlobalActiveIdx + (ev.key === 'ArrowDown' ? 1 : -1), true);
+        if (row) input.focus();
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (sjGlobalInputDebounce || sjNormalizeText(input.value) !== sjGlobalQuery || (!globalBusy && !sjGlobalResults.length)) {
+          sjRunGlobalSearch(input.value);
+        } else if (!globalBusy) {
+          sjSelectGlobalItem(sjGlobalResults[row ? Number(row.dataset.idx) : sjGlobalActiveIdx]);
+        }
+      }
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'ag-sj-gm-close';
+    closeBtn.title = '关闭 (Esc)';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      sjCloseGlobalModal();
+    });
+
+    head.appendChild(input);
+    head.appendChild(closeBtn);
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'ag-sj-gm-toolbar';
+
+    const scopeWrap = document.createElement('div');
+    scopeWrap.className = 'ag-sj-filters';
+    [
+      { key: 'all', label: '全部' },
+      { key: 'active', label: '活跃' },
+      { key: 'archived', label: '归档' }
+    ].forEach((opt) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'ag-sj-chip';
+      chip.dataset.scope = opt.key;
+      chip.dataset.active = sjGlobalScope === opt.key ? '1' : '0';
+      chip.textContent = opt.label;
+      chip.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjGlobalScope = opt.key;
+        scopeWrap.querySelectorAll('.ag-sj-chip').forEach((c) => {
+          c.dataset.active = c.dataset.scope === sjGlobalScope ? '1' : '0';
+        });
+        if (input.value.trim()) sjRunGlobalSearch(input.value);
+      });
+      scopeWrap.appendChild(chip);
+    });
+
+    const statusEl = document.createElement('span');
+    statusEl.className = 'ag-sj-gm-status';
+    statusEl.textContent = '输入关键词开始跨会话检索';
+
+    toolbar.appendChild(scopeWrap);
+    toolbar.appendChild(statusEl);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'ag-sj-gm-list';
+
+    const foot = document.createElement('div');
+    foot.className = 'ag-sj-gm-foot';
+    foot.textContent = '↑↓ 或单击选择 · Enter 或双击跳转 · Esc 关闭';
+
+    modal.appendChild(head);
+    modal.appendChild(toolbar);
+    modal.appendChild(listEl);
+    modal.appendChild(foot);
+    bd.appendChild(modal);
+    document.body.appendChild(bd);
+
+    if (input.value) {
+      if (input.value === sjGlobalQuery && sjGlobalResults.length > 0) {
+        sjRenderGlobalResults(globalStatus);
+      } else {
+        sjRunGlobalSearch(input.value);
+      }
+    } else {
+      sjGlobalQuery = '';
+      sjGlobalResults = [];
+      sjGlobalActiveIdx = -1;
+      sjRenderGlobalResults('输入关键词开始跨会话检索');
+    }
+    defer(() => {
+      if (!bd.isConnected) return;
+      input.focus();
+      input.select();
+    }, 0);
   }
 
   function sjReadFastPickQuery(fastpick) {
     if (!fastpick) return '';
+    // 死锁官方搜索框 [data-testid="fastpick-input"]，绝不误读前置分类隐藏 input ("Conversations")
     const exactInput = fastpick.querySelector('[data-testid="fastpick-input"]');
     if (exactInput && typeof exactInput.value === 'string') {
       return sjNormalizeText(exactInput.value);
@@ -1083,8 +2071,23 @@
 
   function sjSchedulePending(payload) {
     if (!payload || !payload.query || !payload.targetId) return;
-    sjRunSeq += 1;
-    payload.stepPromise = sjFetchMatchedStep(payload.query, payload.targetId, payload.snippet);
+    if (disposed || !validId(payload.targetId)) return;
+    cancel(sjLocalInputDebounce);
+    sjLocalInputDebounce = 0;
+    if (!payload.fromGlobalModal) invalidateJump();
+    // 点击/回车瞬间立刻提前并行预取 matchedStepIndex，已有有效非负步号或预取 Promise 时绝不覆空
+    if (!payload.stepPromise) {
+      const presetStep =
+        Number.isInteger(payload.stepIndex) && payload.stepIndex >= 0
+          ? payload.stepIndex
+          : Number.isInteger(payload.matchedStepIndex) && payload.matchedStepIndex >= 0
+            ? payload.matchedStepIndex
+            : null;
+      payload.stepPromise =
+        presetStep !== null
+          ? Promise.resolve({ stepIndex: presetStep, snippet: payload.snippet || '' })
+          : sjFetchMatchedStep(payload.query, payload.targetId, payload.snippet);
+    }
     sjPending = payload;
     const prevHref = location.href;
     const prevConvId = sjGetConvIdFromPath();
@@ -1110,6 +2113,7 @@
       if (readyInTarget) {
         const p = sjPending;
         sjPending = null;
+        // 同步更新全局路由基线，防止 sjRouteWatchTimer 随后误判为“手动切换其他会话”而自杀！
         sjLastHref = location.href;
         sjLastConvId = curConvId;
         sjActiveConvId = curConvId;
@@ -1127,6 +2131,7 @@
   }
 
   function onSjPointerDownCapture(ev) {
+    if (disposed) return;
     if (typeof ev.button === 'number' && ev.button !== 0) return;
     const t = ev.target;
     if (!t || !t.closest) return;
@@ -1166,7 +2171,15 @@
   }
 
   function onSjKeyDownCapture(ev) {
+    if (disposed || ev.isComposing) return;
     if (ev.key === 'Escape') {
+      const globalBd = document.getElementById(SJ_GLOBAL_BACKDROP_ID);
+      if (globalBd) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjCloseGlobalModal();
+        return;
+      }
       const bar = document.getElementById(SEARCH_JUMP_BAR_ID);
       if (bar) {
         sjCloseBar(true);
@@ -1174,6 +2187,18 @@
       return;
     }
 
+    if ((ev.ctrlKey || ev.metaKey) && ev.altKey && !ev.shiftKey && !ev.isComposing && String(ev.key || '').toLowerCase() === 'f') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (document.getElementById(SJ_GLOBAL_BACKDROP_ID)) {
+        sjCloseGlobalModal();
+      } else {
+        sjOpenGlobalModal(sjQuery);
+      }
+      return;
+    }
+
+    if (document.getElementById(SJ_GLOBAL_BACKDROP_ID) && !(ev.ctrlKey && ev.shiftKey && String(ev.key).toLowerCase() === 'f')) return;
     const fastpick = document.querySelector('[data-testid="fastpick"]');
     if (fastpick && ev.key === 'Enter' && !ev.isComposing) {
       const highlighted = fastpick.querySelector('[data-item-id][data-highlighted]') || fastpick.querySelector('[data-item-id][aria-selected="true"]');
@@ -1186,16 +2211,34 @@
       ev.preventDefault();
       ev.stopPropagation();
       sjStepMatch(ev.shiftKey ? -1 : 1);
+      return;
+    }
+
+    if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && !ev.isComposing && String(ev.key || '').toLowerCase() === 'f') {
+      const existingBar = document.getElementById(SEARCH_JUMP_BAR_ID);
+      if (existingBar && existingBar.isConnected && !document.getElementById(SJ_GLOBAL_BACKDROP_ID)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        sjCloseBar(true);
+        return;
+      }
+      const conv = document.querySelector('[data-testid="conversation-view"]');
+      if (conv) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (document.getElementById(SJ_GLOBAL_BACKDROP_ID)) sjCloseGlobalModal();
+        const bar = sjEnsureBar();
+        const input = bar.querySelector('.ag-sj-input');
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }
     }
   }
 
   function onSjWheelOrTouch() {
     sjUserScrolled = true;
-  }
-
-  function onSjWindowResize() {
-    const sjBar = document.getElementById(SEARCH_JUMP_BAR_ID);
-    if (sjBar) sjPositionBar(sjBar);
   }
 
   const sjRouteWatchTimer = setInterval(() => {
@@ -1206,6 +2249,7 @@
       sjLastHref = location.href;
       sjLastConvId = curConvId;
       if (convChanged) {
+        if (sjPending && curConvId && sjPending.targetId !== curConvId) invalidateJump();
         if (!sjPending || (curConvId && sjPending.targetId !== curConvId)) {
           if (sjActiveConvId && sjActiveConvId !== curConvId) {
             sjCloseBar(true);
@@ -1217,11 +2261,19 @@
     }
   }, 250);
 
+  function onSjWindowResize() {
+    const bar = document.getElementById(SEARCH_JUMP_BAR_ID);
+    if (bar && bar.isConnected) {
+      sjPositionBar(bar);
+      sjRenderMatchList();
+    }
+  }
+
   document.addEventListener('pointerdown', onSjPointerDownCapture, true);
   document.addEventListener('keydown', onSjKeyDownCapture, true);
   window.addEventListener('wheel', onSjWheelOrTouch, { passive: true });
   window.addEventListener('touchstart', onSjWheelOrTouch, { passive: true });
-  window.addEventListener('resize', onSjWindowResize);
+  window.addEventListener('resize', onSjWindowResize, { passive: true });
 
   function cleanupAll() {
     if (disposed) return;
@@ -1231,14 +2283,32 @@
     window.removeEventListener('wheel', onSjWheelOrTouch);
     window.removeEventListener('touchstart', onSjWheelOrTouch);
     window.removeEventListener('resize', onSjWindowResize);
+    if (sjLocalInputDebounce) {
+      cancel(sjLocalInputDebounce);
+      sjLocalInputDebounce = 0;
+    }
+    if (sjGlobalInputDebounce) {
+      cancel(sjGlobalInputDebounce);
+      sjGlobalInputDebounce = 0;
+    }
     clearInterval(sjRouteWatchTimer);
+    sjCloseGlobalModal();
     sjCloseBar(true);
     sjCachedRpc = null;
+    for (const token of timeouts) clearTimeout(token);
+    for (const id of frames) cancelAnimationFrame(id);
+    timeouts.clear();
+    frames.clear();
+    if (window.__ag_search_jump_cleanup === cleanupAll) delete window.__ag_search_jump_cleanup;
   }
-
   window.__ag_search_jump_cleanup = cleanupAll;
-
-  if (typeof ctx !== 'undefined' && ctx && typeof ctx.onCleanup === 'function') {
-    ctx.onCleanup(cleanupAll);
-  }
+  if (typeof ctx !== 'undefined' && ctx && typeof ctx.onCleanup === 'function') ctx.onCleanup(cleanupAll);
 })();
+
+    })(scoped);
+    fn=window[cleanup];
+    if(typeof fn!=='function')throw Error('Plugin failed to mount: '+id);
+    window[cleanup]=dispose;
+    if(owner==='theme')host.onCleanup(dispose);
+  }catch(e){dispose();throw e}
+})(typeof ctx==='object'&&ctx?ctx:null);

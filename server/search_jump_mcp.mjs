@@ -1,257 +1,168 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+// Node 22+ · shared native adapter. Only local Antigravity targets with matching host markers.
+import fs from 'node:fs';
+import os from 'node:os';
+import net from 'node:net';
+import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(__dirname, '..');
-const CSS_PATH = join(ROOT, 'custom.css');
-const JS_PATH = join(ROOT, 'custom.js');
-const PID_FILE = join(ROOT, '.daemon.pid');
-const VER = '1.0.0';
-const STYLE_ID = 'ag-search-jump-style';
-const HASH_KEY = '__ag_search_jump_hash';
-
-const ARGS = process.argv.slice(2);
-const IS_DAEMON = ARGS.includes('--daemon');
-const IS_STOP = ARGS.includes('--stop');
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readDaemonPid() {
-  if (!existsSync(PID_FILE)) return null;
-  const raw = readFileSync(PID_FILE, 'utf8').trim();
-  const pid = Number(raw);
-  return Number.isInteger(pid) && pid > 0 ? pid : null;
-}
-
-function cleanupPidFile() {
-  try {
-    if (existsSync(PID_FILE) && readDaemonPid() === process.pid) {
-      unlinkSync(PID_FILE);
-    }
-  } catch {}
-}
-
-if (IS_STOP) {
-  const pid = readDaemonPid();
-  if (pid && isPidAlive(pid)) {
-    try { process.kill(pid, 'SIGTERM'); } catch {}
-  }
-  try { if (existsSync(PID_FILE)) unlinkSync(PID_FILE); } catch {}
-  process.exit(0);
-}
-
-if (IS_DAEMON) {
-  const existing = readDaemonPid();
-  if (existing && existing !== process.pid && isPidAlive(existing)) {
-    process.exit(0);
-  }
-  try { writeFileSync(PID_FILE, String(process.pid), 'utf8'); } catch {}
-  process.on('exit', cleanupPidFile);
-  process.on('SIGINT', () => { cleanupPidFile(); process.exit(0); });
-  process.on('SIGTERM', () => { cleanupPidFile(); process.exit(0); });
-}
-
-function calcBundleHash(cssText, jsText) {
-  return createHash('sha1').update(cssText).update('\0').update(jsText).digest('hex').slice(0, 12);
-}
-
-let lastStatus = {
-  ok: true,
-  version: VER,
-  injectedCount: 0,
-  lastCheckAt: null,
-  lastError: 'ok',
+import {createHash} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const {id,ver,tool,style,js,css}={
+  "id": "agy-search-jump",
+  "ver": "2.1.0",
+  "tool": "search_jump",
+  "style": "ag-search-jump-style",
+  "js": "custom.js",
+  "css": "custom.css"
 };
-
-async function getAgyCdpPort() {
-  const candidates = [];
-  if (process.env.APPDATA) {
-    candidates.push(join(process.env.APPDATA, 'Antigravity', 'DevToolsActivePort'));
-  }
-  candidates.push(
-    join(homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'),
-    join(homedir(), '.config', 'Antigravity', 'DevToolsActivePort')
-  );
-  for (const portFile of candidates) {
-    if (!existsSync(portFile)) continue;
-    const first = readFileSync(portFile, 'utf8').split(/\r?\n/)[0]?.trim();
-    const port = Number(first);
-    if (Number.isInteger(port) && port > 0) return port;
-  }
-  // 兜底探测常用固定调试端口（如手动传 --remote-debugging-port=9222 且未落盘 DevToolsActivePort 时）
-  for (const fallbackPort of [9222, 9229]) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${fallbackPort}/json/version`, { signal: AbortSignal.timeout(800) });
-      if (r.ok) return fallbackPort;
-    } catch {}
+const sha=s=>createHash('sha256').update(s).digest('hex');
+function endpoint(){
+  const dirs=process.platform==='win32'?[process.env.APPDATA]:[path.join(os.homedir(),process.platform==='darwin'?'Library/Application Support':'.config')];
+  for(const dir of dirs.filter(Boolean)){
+    for(const app of ['Antigravity','Antigravity Insiders']){
+      try{
+        const p=Number(fs.readFileSync(path.join(dir,app,'DevToolsActivePort'),'utf8').split(/\r?\n/)[0]);
+        if(Number.isInteger(p)&&p>0&&p<=65535)return p;
+      }catch{}
+    }
   }
   return null;
 }
-
-function cdpRpc(ws, method, params = {}) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const id = Math.floor(Math.random() * 1e6) + 1;
-    const timer = setTimeout(() => rejectPromise(new Error(`${method} timeout`)), 4000);
-    const onMsg = (ev) => {
-      try {
-        const obj = JSON.parse(ev.data);
-        if (obj.id === id) {
-          clearTimeout(timer);
-          ws.removeEventListener('message', onMsg);
-          if (obj.error) rejectPromise(new Error(obj.error.message || 'CDP error'));
-          else resolvePromise(obj.result);
-        }
-      } catch {}
+function eligible(p,port){
+  if(!p||p.type!=='page'||!p.webSocketDebuggerUrl||/Launchpad/i.test(p.title||''))return false;
+  try{
+    const ws=new URL(p.webSocketDebuggerUrl),u=new URL(p.url);
+    if(ws.protocol!=='ws:'||!['127.0.0.1','localhost','[::1]'].includes(ws.hostname)||+ws.port!==port||!ws.pathname.startsWith('/devtools/page/')||ws.username||ws.password)return false;
+    return u.protocol==='vscode-file:'||(['http:','https:'].includes(u.protocol)&&['127.0.0.1','localhost','[::1]'].includes(u.hostname));
+  }catch{return false}
+}
+function evaluate(ws,expression){
+  return new Promise((resolve,reject)=>{
+    const message=e=>{
+      let obj;try{obj=JSON.parse(e.data)}catch{return}
+      if(obj.id!==1)return;
+      if(obj.error||obj.result?.exceptionDetails)return finish(new Error('page evaluation failed'));
+      finish(null,obj.result?.result?.value);
     };
-    ws.addEventListener('message', onMsg);
-    ws.send(JSON.stringify({ id, method, params }));
+    const close=()=>finish(new Error('page closed'));
+    const timer=setTimeout(()=>finish(new Error('page timeout')),3500);
+    function finish(err,v){
+      clearTimeout(timer);ws.removeEventListener('message',message);ws.removeEventListener('close',close);
+      if(err)reject(err);else resolve(v);
+    }
+    ws.addEventListener('message',message);ws.addEventListener('close',close);
+    try{ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression,returnByValue:true}}))}catch{close()}
   });
 }
-
-async function injectIntoPage(wsUrl, cssText, jsText, hash, force = false) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error('WS connect timeout')), 3000);
-    ws.onopen = () => { clearTimeout(t); res(); };
-    ws.onerror = () => { clearTimeout(t); rej(new Error('WS connect error')); };
-  });
-  try {
-    const check = await cdpRpc(ws, 'Runtime.evaluate', {
-      returnByValue: true,
-      expression: `Boolean(window[${JSON.stringify(HASH_KEY)}] === ${JSON.stringify(hash)} && document.getElementById(${JSON.stringify(STYLE_ID)}))`,
+function probe(){
+  if(!(window.__APP_CONFIG__?.productName==='antigravity'||window.electronNative?.getZoomLevel&&window.electronNative?.wcvBrowser||document.querySelector('link[href*="/jetbox.css"],body[data-agy-theme],body[data-newux-theme],[id="antigravity.agentSidePanelInputBox"]')))return 'other';
+  return 'host';
+}
+function state(id,style,stamp,ver){
+  const p=window.__agyPublicPluginsV1?.[id];
+  if(!p?.alive?.())return 'absent';
+  if(p.version!==ver)return 'conflict';
+  if(p.owner==='theme')return 'theme';
+  return p.stamp===stamp&&document.getElementById(style)?.dataset.agyStamp===stamp?'active':'stale';
+}
+function prepare(id,style,ver){
+  const p=window.__agyPublicPluginsV1?.[id];
+  if(p?.alive?.()&&(p.owner==='theme'||p.version!==ver))return false;
+  p?.dispose?.();
+  document.getElementById(style)?.remove();
+  return true;
+}
+function applyStyle(id,style,stamp,cssText){
+  const p=window.__agyPublicPluginsV1?.[id];
+  if(!p?.alive?.()||p.owner!=='native')throw Error('inactive');
+  const st=document.createElement('style');
+  st.id=style;st.textContent=cssText;st.dataset.agyStamp=stamp;
+  (document.head||document.documentElement).appendChild(st);p.stamp=stamp;
+}
+const call=(fn,...args)=>'('+fn.toString()+')('+args.map(v=>JSON.stringify(v)).join(',')+')';
+async function inject(page,source,styles,force){
+  const ws=new WebSocket(page.webSocketDebuggerUrl);
+  try{
+    await new Promise((res,rej)=>{
+      const t=setTimeout(()=>rej(new Error('connect timeout')),2500);
+      ws.onopen=()=>{clearTimeout(t);res()};
+      ws.onerror=()=>{clearTimeout(t);rej(new Error('connection failed'))};
     });
-    if (!force && check?.result?.value === true) return false;
-
-    const payload = `(() => {
-      let st = document.getElementById(${JSON.stringify(STYLE_ID)});
-      if (!st) {
-        st = document.createElement('style');
-        st.id = ${JSON.stringify(STYLE_ID)};
-        (document.head || document.documentElement).appendChild(st);
-      }
-      st.textContent = ${JSON.stringify(cssText)};
-    })();\n${jsText}\nwindow[${JSON.stringify(HASH_KEY)}] = ${JSON.stringify(hash)};`;
-    await cdpRpc(ws, 'Runtime.evaluate', { returnByValue: false, expression: payload });
-    return true;
-  } finally {
-    try { ws.close(); } catch {}
-  }
+    if(await evaluate(ws,call(probe))!=='host')return 'ignored';
+    const stamp=sha(source+'\0'+styles);
+    const verify=call(state,id,style,stamp,ver);
+    const old=await evaluate(ws,verify);
+    if(old==='theme')return 'theme';
+    if(old==='conflict')throw Error('different version already active');
+    if(old==='active'&&!force)return 'cached';
+    const payload='(()=>{if('+call(probe)+'!=="host"||!'+call(prepare,id,style,ver)+')return false;\n'+source+'\n;'+call(applyStyle,id,style,stamp,styles)+';return true})()';
+    if(await evaluate(ws,payload)!==true||await evaluate(ws,verify)!=='active')throw Error('instance verification failed');
+    return 'updated';
+  }finally{try{ws.close()}catch{}}
 }
-
-async function syncAllPages(force = false) {
-  const port = await getAgyCdpPort();
-  if (!port) {
-    lastStatus = { ...lastStatus, lastCheckAt: new Date().toISOString(), lastError: 'DevToolsActivePort not found' };
-    return lastStatus;
-  }
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2500) });
-  if (!res.ok) throw new Error(`CDP HTTP ${res.status}`);
-  const list = await res.json();
-  const pages = list.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && /Antigravity/i.test(t.title || '') && !String(t.url || '').startsWith('data:'));
-  const cssText = readFileSync(CSS_PATH, 'utf8');
-  const jsText = readFileSync(JS_PATH, 'utf8');
-  const hash = calcBundleHash(cssText, jsText);
-
-  let count = 0;
-  for (const p of pages) {
-    try {
-      const changed = await injectIntoPage(p.webSocketDebuggerUrl, cssText, jsText, hash, force);
-      if (changed) count++;
-    } catch {}
-  }
-  lastStatus = {
-    ok: true,
-    version: VER,
-    injectedCount: pages.length,
-    updatedThisTick: count,
-    lastCheckAt: new Date().toISOString(),
-    lastError: 'ok',
-  };
-  return lastStatus;
+function empty(reason){
+  return {ok:false,version:ver,candidateCount:0,injectedCount:0,updatedThisTick:0,failedCount:0,themeCount:0,ignoredCount:0,lastCheckAt:new Date().toISOString(),lastError:reason};
 }
-
-const TOOLS = [
-  {
-    name: 'search_jump_status',
-    description: '查看 agy-search-jump 搜索定位插件的当前 CDP 注入状态。',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'search_jump_reinject',
-    description: '强制向所有 Antigravity 窗口重新注入搜索定位脚本与样式。',
-    inputSchema: { type: 'object', properties: {} },
-  },
-];
-
-if (!IS_DAEMON) {
-  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-
-  rl.on('line', async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let req;
-    try { req = JSON.parse(trimmed); } catch { return; }
-
-    if (req.method === 'initialize') {
-      return send({
-        jsonrpc: '2.0',
-        id: req.id,
-        result: {
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'agy-search-jump', version: VER },
-        },
-      });
+async function sync(force=false){
+  const port=endpoint();if(!port)return empty('DevToolsActivePort unavailable');
+  const st=empty('no eligible host page');
+  let pages,source,styles;
+  try{
+    const response=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(2500),redirect:'error'});
+    if(!response.ok)throw Error();
+    pages=(await response.json()).filter(p=>eligible(p,port));
+    source=fs.readFileSync(path.join(root,js),'utf8');styles=fs.readFileSync(path.join(root,css),'utf8');
+  }catch{return empty('host or bundle unavailable')}
+  for(const p of pages){
+    try{
+      const result=await inject(p,source,styles,force);
+      if(result==='ignored'){st.ignoredCount++;continue}
+      st.injectedCount++;if(result==='updated')st.updatedThisTick++;if(result==='theme')st.themeCount++;
+    }catch(e){
+      st.failedCount++;
+      st.lastError=['page evaluation failed','page timeout','connection failed','instance verification failed','different version already active'].includes(e?.message)?e.message:'page unavailable';
     }
-    if (req.method === 'notifications/initialized') return;
-    if (req.method === 'tools/list') {
-      return send({ jsonrpc: '2.0', id: req.id, result: { tools: TOOLS } });
+  }
+  st.candidateCount=st.injectedCount+st.failedCount;
+  st.ok=st.injectedCount>0&&!st.failedCount;
+  if(st.ok)st.lastError='ok';return st;
+}
+let pending=Promise.resolve(),polling=false;
+function run(force){const p=pending.then(()=>sync(force)).catch(()=>empty('check failed'));pending=p;return p}
+function poll(){if(polling)return;polling=true;run(false).finally(()=>{polling=false})}
+const key='agy-'+sha(root+':'+id).slice(0,24);
+const pipe=process.platform==='win32'?'\\\\.\\pipe\\'+key:path.join(os.tmpdir(),key+'.sock');
+const send=o=>process.stdout.write(JSON.stringify(o)+'\n');
+function start(){
+  poll();const t=setInterval(poll,2000);
+  const shutdown=()=>{clearInterval(t);process.exit(0)};
+  process.once('SIGINT',shutdown);process.once('SIGTERM',shutdown);
+  if(process.argv.includes('--daemon'))return;
+  const rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
+  rl.once('close',shutdown);
+  rl.on('line',async line=>{
+    let r;try{r=JSON.parse(line)}catch{return}
+    if(r.id===undefined)return;
+    const reply=result=>send({jsonrpc:'2.0',id:r.id,result});
+    if(r.method==='initialize')return reply({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:id,version:ver}});
+    if(r.method==='tools/list')return reply({tools:['status','reinject'].map(k=>({name:tool+'_'+k,description:id+(k==='status'?' 注入状态':' 重新注入'),inputSchema:{type:'object',properties:{}}}))});
+    if(r.method==='tools/call'&&[tool+'_status',tool+'_reinject'].includes(r.params?.name)){
+      const v=await run(r.params.name===tool+'_reinject');return reply({isError:!v.ok,content:[{type:'text',text:JSON.stringify(v)}]});
     }
-    if (req.method === 'tools/call') {
-      try {
-        const name = req.params?.name;
-        if (name === 'search_jump_status') {
-          const st = await syncAllPages(false);
-          return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify(st, null, 2) }] } });
-        }
-        if (name === 'search_jump_reinject') {
-          const st = await syncAllPages(true);
-          return send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify(st, null, 2) }] } });
-        }
-        return send({ jsonrpc: '2.0', id: req.id, result: { isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] } });
-      } catch (err) {
-        return send({ jsonrpc: '2.0', id: req.id, result: { isError: true, content: [{ type: 'text', text: err?.message || String(err) }] } });
-      }
-    }
-    if (req.id !== undefined) {
-      send({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Unsupported method: ${req.method}` } });
-    }
+    send({jsonrpc:'2.0',id:r.id,error:{code:-32601,message:'Unsupported method or tool'}});
   });
 }
-
-let busy = false;
-syncAllPages(false).catch(() => {});
-setInterval(async () => {
-  if (busy) return;
-  busy = true;
-  try {
-    await syncAllPages(false);
-  } catch (err) {
-    lastStatus = { ...lastStatus, lastCheckAt: new Date().toISOString(), lastError: err?.message || String(err) };
-  } finally {
-    busy = false;
-  }
-}, 2000);
+// A daemon owns its endpoint. Never signal a process by a recycled PID.
+if(process.argv.includes('--stop')){
+  const c=net.createConnection(pipe);
+  c.setTimeout(1600,()=>c.destroy());
+  c.on('error',()=>{process.exitCode=1});
+  c.once('data',d=>{if(d.toString()===key)c.end('stop '+key);else c.destroy()});
+}else if(process.argv.includes('--daemon')){
+  const server=net.createServer(s=>{
+    s.setTimeout(1800,()=>s.destroy());s.on('error',()=>{});s.write(key);
+    s.once('data',d=>{if(d.toString()==='stop '+key){s.end();server.close();process.exit(0)}else s.destroy()});
+  });
+  server.once('error',e=>{if(e.code!=='EADDRINUSE')process.exitCode=1});
+  server.listen(pipe,start);
+}else start();
