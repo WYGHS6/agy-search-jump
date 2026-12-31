@@ -1,7 +1,7 @@
 {
   "name": "agy-search-jump",
   "displayName": "搜索定位 · Search Jump",
-  "version": "2.1.0",
+  "version": "3.0.1",
   "description": "Ctrl+Shift+F 搜索本窗正文，Ctrl+Alt+F 跨会话搜索。方向键选择，Enter 或双击跳转。只使用宿主检索接口，找不到原文时提示未确认",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

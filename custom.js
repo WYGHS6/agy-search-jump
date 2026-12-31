@@ -2,7 +2,7 @@
   'use strict';
   const {id,version,cleanup,style}={
   "id": "agy-search-jump",
-  "version": "2.1.0",
+  "version": "3.0.1",
   "cleanup": "__ag_search_jump_cleanup",
   "style": "ag-search-jump-style"
 };
@@ -37,7 +37,7 @@
   registry[id]=entry;
   try{
     ((ctx)=>{
-/** agy-search-jump 2.1.0 · 会话正文定位与跨会话检索 */
+/** agy-search-jump 3.0.1 · 会话正文定位与跨会话检索 */
 (function () {
   'use strict';
   if (typeof window.__ag_search_jump_cleanup === 'function') window.__ag_search_jump_cleanup();

@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const {id,ver,tool,style,js,css}={
   "id": "agy-search-jump",
-  "ver": "2.1.0",
+  "ver": "3.0.1",
   "tool": "search_jump",
   "style": "ag-search-jump-style",
   "js": "custom.js",
