@@ -32,8 +32,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 4592,
-      "sha256": "b5d39a1c48914c13aa1998a013547635673e41c0179962a3e34baa45c48a9cf9"
+      "bytes": 5993,
+      "sha256": "717e4eafd5829e34ee88bea9930aa70ff0fc38743524b601ee937cc2086c7078"
     },
     {
       "path": "server/search_jump_mcp.mjs",

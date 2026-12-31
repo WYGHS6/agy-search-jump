@@ -1,17 +1,24 @@
 # agy-search-jump
 
-Antigravity **正文精搜与跨会话直达定位**扩展（`v2.1.0` 独立插件版，零依赖汉化补丁，同时兼容 `chuanban-antigravity-theme-patch` `v6.5.2` 及以下版本的 `user/` 挂载与自动互让）
+Antigravity **正文精搜与跨会话直达定位**扩展（`v2.1.0` 独立插件版，零依赖汉化补丁，同时兼容 `chuanban-antigravity-theme-patch` `v6.5.2` 及以下版本的 `user/` 挂载与自动互让）。懒得手动折腾的话，也可以直接把本仓库链接丢给你的 AI Agent 一键代装。
 
 ![agy-search-jump 主图](assets/cover.jpg)
 
 ![原生搜索与 agy-search-jump 对比](assets/comparison.jpg)
 
-## v2.1.0 核心特性
+## 背景
 
-- **本窗正文精搜（`Ctrl+Shift+F`）**：严格只搜用户提问与 AI 回复正文，过滤工具日志噪声；宽屏自动右停靠并避让官方侧栏与概览面板，窄屏顶部展开；输入时不自动乱滚，支持方向键/单击选择、点击或 `Enter` 精准跳转
-- **独立跨会话搜索弹窗（`Ctrl+Alt+F`）**：支持「全部 / 活跃 / 归档」筛选，直调宿主检索接口获取精确步号 `matchedStepIndex`，跳过翻页直接定位到千轮历史切片，跳转后可保持侧栏展开继续精搜
-- **原生双色高亮 + 呼吸光圈**：基于 `CSS.highlights` 渲染全部命中与当前焦点双色高亮，不侵入 React DOM 节点，兼容折叠后的长文本卡片，按 `Esc` 或切换会话自动清场
-- **独立运行 & 多插件共存**：自带零第三方依赖的 CDP 自动注入守护进程，可单独安装，也可与同系列其它 3 款插件（一键压缩、长文本折叠、划词翻译）同时启用无冲突
+Antigravity 原生搜索对话时，后端 `searchConversations` 接口其实已经返回了精确命中步号 `matchedStepIndex`，会话页内部也早已实现按步号加载历史切片的 `navigateTo(stepIndex)`，但前端点击搜索结果时只传了 `cascadeId`，导致每次都会一头掉进会话最底端的最新一条消息。
+
+本插件把两端直接接通，搜索点进去直接跳到命中位置，并在 `v2.1.0` 补齐了本窗正文精搜侧栏与独立跨会话搜索弹窗。
+
+## 功能特性
+
+- **本窗正文精搜（`Ctrl+Shift+F`，v2.0+ 新增）**：严格只扫用户提问与 AI 回复正文，过滤工具日志噪声；宽屏自动右停靠并实时避让官方右侧面板与概览浮层，窄屏顶部展开；输入时不自动乱滚，支持方向键/单击选择、点击或 `Enter` 精准跳转
+- **独立跨会话搜索弹窗（`Ctrl+Alt+F`，v2.1.0 新增）**：支持「全部 / 活跃 / 归档」筛选，直调宿主 `searchConversations` 接口获取精确步号 `matchedStepIndex`，跨几千步历史零翻页直达，无需一批批手动点加载更早消息；跳转后可保持侧栏展开继续精搜
+- **摘要打分锁定目标行**：同一会话多处命中时，结合搜索摘要 `snippet` 精确锁定对应消息行并平滑滚到视口中央；若搜索命中标题等无步号场景则自动降级为温和翻旧兜底
+- **原生双色高亮 + 呼吸光圈**：基于浏览器原生 `CSS.highlights` 渲染全部命中（琥珀淡黄）与当前焦点（橙金）双色高亮，配合消息块呼吸脉动光圈，不侵入 React 文本节点；兼容 `agy-paste-card` 折叠的长文本气泡，支持 `↑ / ↓`（或 `F3` / `Shift+F3`）切换，按 `Esc`、点 `×` 或切换会话自动清场不串台
+- **独立免汉化 & 多插件共存**：自带零第三方依赖的 CDP 自动注入守护进程，可单独安装，也可与 `agy-paste-card`、`agy-compact-button`、`agy-selection-translate` 同时启用完全隔离无冲突
 
 ---
 
@@ -45,7 +52,7 @@ Antigravity **正文精搜与跨会话直达定位**扩展（`v2.1.0` 独立插�
 1. 确保本机已安装 `Node.js 22+`，且 Antigravity 启动已开启调试端口（如 `--remote-debugging-port=9222` 或已生成 `DevToolsActivePort`）
 2. 下载本仓库根目录或 Release 中的 `AGY搜索定位-v2.1.0.zip`，完整解压至：
    - `%USERPROFILE%\.gemini\config\plugins\agy-search-jump\`
-3. 在 Antigravity 插件管理中启用 `agy-search-jump`（或重启 Antigravity）即可自动注入
+3. 在 Antigravity 插件管理中启用 `agy-search-jump`（或重启 Antigravity），MCP 守护进程会自动每 2 秒检查并注入脚本与样式
 
 ### 方式二：已有 `theme-patch` 用户挂载
 
@@ -62,8 +69,9 @@ Antigravity **正文精搜与跨会话直达定位**扩展（`v2.1.0` 独立插�
 
 ## 说明
 
-- **适用版本**：Antigravity `2.36 ~ 2.43+`（已在 `2.43.1` 与 `theme-patch v6.5.2` 实测兼容）
-- 本插件仅调用宿主自带检索接口做只读定位增强，不修改 Antigravity 核心二进制文件
+- **适用版本**：Antigravity `2.36 ~ 2.43+`（已在 `2.43.1` 与 `theme-patch v6.5.2` 实测兼容，支持跨 5700+ 步长会话与冷会话直达）
+- 若命中内容藏在官方默认折叠的思考过程或工具输出日志内部，插件仍会定位到对应步数切片并提示「可能在折叠工具/思考块内」，不会擅自展开折叠面板
+- 本插件仅作前端只读查询与 UI 定位增强，不修改 Antigravity 核心二进制文件
 
 ## License
 
