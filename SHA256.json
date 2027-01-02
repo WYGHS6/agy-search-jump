@@ -1,19 +1,29 @@
 {
   "files": [
     {
+      "path": "assets/comparison.jpg",
+      "bytes": 129732,
+      "sha256": "a2b46eb8c20dc606e4a7ca7b2e8aa2d82af535660999c22cfa6c14954a70b35c"
+    },
+    {
+      "path": "assets/cover.jpg",
+      "bytes": 135397,
+      "sha256": "e4d3e26027cabb0dc947cea5616d4e5e4bf3f65f6a6543c8049c7e2844e50bcb"
+    },
+    {
       "path": "assets/logo.svg",
       "bytes": 1015,
       "sha256": "cbb664ef71abb22f935a5d17688d77c4cb1f57abf797480debebe294ceeebd1f"
     },
     {
       "path": "custom.css",
-      "bytes": 12162,
-      "sha256": "7e1ac47700c9e152cc1ed65685d6028291ef766e93ae5b662566b6f29f2aefc7"
+      "bytes": 12477,
+      "sha256": "5682231097a67fb005e0b084530a7630ab869d7324f457c70742b9611ec6944b"
     },
     {
       "path": "custom.js",
-      "bytes": 85590,
-      "sha256": "a95f34f08ec3ab7172b2ce40d2ccd4b4ff1418ed27177a3772757e6cfa4a1e99"
+      "bytes": 87128,
+      "sha256": "68f9edaa0493780738ac7a696a713e0c3e993e0b4dd95ddb2438f5f408fbae13"
     },
     {
       "path": "LICENSE",
@@ -37,8 +47,8 @@
     },
     {
       "path": "server/search_jump_mcp.mjs",
-      "bytes": 8616,
-      "sha256": "40bc2efef08740e55166529c7a2ffd4072357f4db65aad0158d2c4bf486f45f7"
+      "bytes": 10776,
+      "sha256": "d5a9f78d5061a38d89ab6417be0bce92eb8343b5ce762b07891279a3dbecfbc1"
     }
   ]
 }

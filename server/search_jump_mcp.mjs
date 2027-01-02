@@ -16,17 +16,30 @@ const {id,ver,tool,style,js,css}={
   "css": "custom.css"
 };
 const sha=s=>createHash('sha256').update(s).digest('hex');
-function endpoint(){
-  const dirs=process.platform==='win32'?[process.env.APPDATA]:[path.join(os.homedir(),process.platform==='darwin'?'Library/Application Support':'.config')];
-  for(const dir of dirs.filter(Boolean)){
-    for(const app of ['Antigravity','Antigravity Insiders']){
+function candidatePorts(){
+  const ports=[];
+  const add=p=>{if(Number.isInteger(p)&&p>0&&p<=65535&&!ports.includes(p))ports.push(p)};
+  const dirs=process.platform==='win32'
+    ?[process.env.APPDATA,path.join(os.homedir(),'AppData','Roaming')]
+    :[process.platform==='darwin'?path.join(os.homedir(),'Library','Application Support'):(process.env.XDG_CONFIG_HOME||path.join(os.homedir(),'.config'))];
+  for(const dir of [...new Set(dirs.filter(Boolean))]){
+    for(const app of ['Antigravity','Antigravity - Insiders','Antigravity Insiders']){
       try{
         const p=Number(fs.readFileSync(path.join(dir,app,'DevToolsActivePort'),'utf8').split(/\r?\n/)[0]);
-        if(Number.isInteger(p)&&p>0&&p<=65535)return p;
+        add(p);
       }catch{}
     }
   }
-  return null;
+  for(const dot of ['.antigravity','.antigravity-insiders']){
+    try{
+      const raw=fs.readFileSync(path.join(os.homedir(),dot,'argv.json'),'utf8');
+      const m=raw.match(/"remote-debugging-port"\s*:\s*(\d+)/);
+      if(m)add(Number(m[1]));
+    }catch{}
+  }
+  add(9222);
+  add(9223);
+  return ports;
 }
 function eligible(p,port){
   if(!p||p.type!=='page'||!p.webSocketDebuggerUrl||/Launchpad/i.test(p.title||''))return false;
@@ -45,12 +58,13 @@ function evaluate(ws,expression){
       finish(null,obj.result?.result?.value);
     };
     const close=()=>finish(new Error('page closed'));
+    const onErr=()=>finish(new Error('connection failed'));
     const timer=setTimeout(()=>finish(new Error('page timeout')),3500);
     function finish(err,v){
-      clearTimeout(timer);ws.removeEventListener('message',message);ws.removeEventListener('close',close);
+      clearTimeout(timer);ws.removeEventListener('message',message);ws.removeEventListener('close',close);ws.removeEventListener('error',onErr);
       if(err)reject(err);else resolve(v);
     }
-    ws.addEventListener('message',message);ws.addEventListener('close',close);
+    ws.addEventListener('message',message);ws.addEventListener('close',close);ws.addEventListener('error',onErr);
     try{ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression,returnByValue:true}}))}catch{close()}
   });
 }
@@ -61,13 +75,13 @@ function probe(){
 function state(id,style,stamp,ver){
   const p=window.__agyPublicPluginsV1?.[id];
   if(!p?.alive?.())return 'absent';
-  if(p.version!==ver)return 'conflict';
   if(p.owner==='theme')return 'theme';
+  if(p.version!==ver)return 'conflict';
   return p.stamp===stamp&&document.getElementById(style)?.dataset.agyStamp===stamp?'active':'stale';
 }
-function prepare(id,style,ver){
+function prepare(id,style,ver,force){
   const p=window.__agyPublicPluginsV1?.[id];
-  if(p?.alive?.()&&(p.owner==='theme'||p.version!==ver))return false;
+  if(p?.alive?.()&&(p.owner==='theme'||(!force&&p.version!==ver)))return false;
   p?.dispose?.();
   document.getElementById(style)?.remove();
   return true;
@@ -85,35 +99,48 @@ async function inject(page,source,styles,force){
   try{
     await new Promise((res,rej)=>{
       const t=setTimeout(()=>rej(new Error('connect timeout')),2500);
-      ws.onopen=()=>{clearTimeout(t);res()};
-      ws.onerror=()=>{clearTimeout(t);rej(new Error('connection failed'))};
+      ws.onopen=()=>{clearTimeout(t);ws.onopen=null;ws.onerror=null;res()};
+      ws.onerror=()=>{clearTimeout(t);ws.onopen=null;ws.onerror=null;rej(new Error('connection failed'))};
     });
     if(await evaluate(ws,call(probe))!=='host')return 'ignored';
     const stamp=sha(source+'\0'+styles);
     const verify=call(state,id,style,stamp,ver);
     const old=await evaluate(ws,verify);
     if(old==='theme')return 'theme';
-    if(old==='conflict')throw Error('different version already active');
+    if(old==='conflict'&&!force)throw Error('different version already active');
     if(old==='active'&&!force)return 'cached';
-    const payload='(()=>{if('+call(probe)+'!=="host"||!'+call(prepare,id,style,ver)+')return false;\n'+source+'\n;'+call(applyStyle,id,style,stamp,styles)+';return true})()';
-    if(await evaluate(ws,payload)!==true||await evaluate(ws,verify)!=='active')throw Error('instance verification failed');
+    const expr='(()=>{if('+call(probe)+'!=="host"||!'+call(prepare,id,style,ver,Boolean(force))+')return false;\n'+source+'\n;'+call(applyStyle,id,style,stamp,styles)+';return true})()';
+    if(await evaluate(ws,expr)!==true||await evaluate(ws,verify)!=='active')throw Error('instance verification failed');
     return 'updated';
   }finally{try{ws.close()}catch{}}
 }
 function empty(reason){
   return {ok:false,version:ver,candidateCount:0,injectedCount:0,updatedThisTick:0,failedCount:0,themeCount:0,ignoredCount:0,lastCheckAt:new Date().toISOString(),lastError:reason};
 }
+async function discoverLiveHost(){
+  const ports=candidatePorts();
+  for(const port of ports){
+    try{
+      const response=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(1500),redirect:'error'});
+      if(!response.ok)continue;
+      const list=await response.json();
+      if(Array.isArray(list)){
+        const pages=list.filter(p=>eligible(p,port));
+        if(pages.length>0)return {port,pages};
+      }
+    }catch{}
+  }
+  return null;
+}
 async function sync(force=false){
-  const port=endpoint();if(!port)return empty('DevToolsActivePort unavailable');
+  const host=await discoverLiveHost();
+  if(!host)return empty('DevToolsActivePort unavailable');
   const st=empty('no eligible host page');
-  let pages,source,styles;
+  let source,styles;
   try{
-    const response=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(2500),redirect:'error'});
-    if(!response.ok)throw Error();
-    pages=(await response.json()).filter(p=>eligible(p,port));
     source=fs.readFileSync(path.join(root,js),'utf8');styles=fs.readFileSync(path.join(root,css),'utf8');
   }catch{return empty('host or bundle unavailable')}
-  for(const p of pages){
+  for(const p of host.pages){
     try{
       const result=await inject(p,source,styles,force);
       if(result==='ignored'){st.ignoredCount++;continue}
@@ -132,10 +159,16 @@ function run(force){const p=pending.then(()=>sync(force)).catch(()=>empty('check
 function poll(){if(polling)return;polling=true;run(false).finally(()=>{polling=false})}
 const key='agy-'+sha(root+':'+id).slice(0,24);
 const pipe=process.platform==='win32'?'\\\\.\\pipe\\'+key:path.join(os.tmpdir(),key+'.sock');
+const cleanupPipe=()=>{if(process.platform!=='win32'){try{fs.unlinkSync(pipe)}catch{}}};
 const send=o=>process.stdout.write(JSON.stringify(o)+'\n');
-function start(){
+function start(daemonServer=null){
   poll();const t=setInterval(poll,2000);
-  const shutdown=()=>{clearInterval(t);process.exit(0)};
+  let exiting=false;
+  const shutdown=()=>{
+    if(exiting)return;exiting=true;clearInterval(t);
+    if(daemonServer){try{daemonServer.close(()=>{cleanupPipe();process.exit(0)})}catch{cleanupPipe();process.exit(0)};setTimeout(()=>{cleanupPipe();process.exit(0)},300).unref();return}
+    process.exit(0);
+  };
   process.once('SIGINT',shutdown);process.once('SIGTERM',shutdown);
   if(process.argv.includes('--daemon'))return;
   const rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
@@ -145,6 +178,7 @@ function start(){
     if(r.id===undefined)return;
     const reply=result=>send({jsonrpc:'2.0',id:r.id,result});
     if(r.method==='initialize')return reply({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:id,version:ver}});
+    if(r.method==='ping')return reply({});
     if(r.method==='tools/list')return reply({tools:['status','reinject'].map(k=>({name:tool+'_'+k,description:id+(k==='status'?' 注入状态':' 重新注入'),inputSchema:{type:'object',properties:{}}}))});
     if(r.method==='tools/call'&&[tool+'_status',tool+'_reinject'].includes(r.params?.name)){
       const v=await run(r.params.name===tool+'_reinject');return reply({isError:!v.ok,content:[{type:'text',text:JSON.stringify(v)}]});
@@ -154,15 +188,38 @@ function start(){
 }
 // A daemon owns its endpoint. Never signal a process by a recycled PID.
 if(process.argv.includes('--stop')){
+  let stopped=false;
   const c=net.createConnection(pipe);
   c.setTimeout(1600,()=>c.destroy());
-  c.on('error',()=>{process.exitCode=1});
-  c.once('data',d=>{if(d.toString()===key)c.end('stop '+key);else c.destroy()});
-}else if(process.argv.includes('--daemon')){
-  const server=net.createServer(s=>{
-    s.setTimeout(1800,()=>s.destroy());s.on('error',()=>{});s.write(key);
-    s.once('data',d=>{if(d.toString()==='stop '+key){s.end();server.close();process.exit(0)}else s.destroy()});
+  c.on('error',()=>{if(!stopped)process.exitCode=1});
+  c.once('data',d=>{
+    if(d.toString()===key){stopped=true;c.end('stop '+key)}else c.destroy();
   });
-  server.once('error',e=>{if(e.code!=='EADDRINUSE')process.exitCode=1});
-  server.listen(pipe,start);
-}else start();
+}else if(process.argv.includes('--daemon')){
+  const listenDaemon=(retried=false)=>{
+    const server=net.createServer(s=>{
+      s.setTimeout(1800,()=>s.destroy());s.on('error',()=>{});s.write(key);
+      s.once('data',d=>{
+        if(d.toString()==='stop '+key){
+          s.end('ok',()=>{server.close(()=>{cleanupPipe();process.exit(0)})});
+          setTimeout(()=>{cleanupPipe();process.exit(0)},300).unref();
+        }else s.destroy();
+      });
+    });
+    server.once('error',e=>{
+      if(e.code==='EADDRINUSE'&&process.platform!=='win32'&&!retried){
+        const probeConn=net.createConnection(pipe);
+        probeConn.setTimeout(800,()=>probeConn.destroy());
+        probeConn.once('connect',()=>{probeConn.destroy()});
+        probeConn.once('error',pe=>{
+          if(pe.code==='ECONNREFUSED'||pe.code==='ENOENT'){cleanupPipe();listenDaemon(true)}
+          else process.exitCode=1;
+        });
+        return;
+      }
+      if(e.code!=='EADDRINUSE')process.exitCode=1;
+    });
+    server.listen(pipe,()=>start(server));
+  };
+  listenDaemon(false);
+}else start(null);
